@@ -30,13 +30,13 @@ cat("\n====================================================================\n")
 cat("DIAGNOSTIC 1: Education distribution in KHANDLE vs BRFSS (imp=1)\n")
 cat("====================================================================\n")
 
-cat("\n--- KHANDLE unweighted counts ---\n")
-print(table(k1$education3_h, useNA = "ifany"))
+cat("\n--- KHANDLE unweighted counts (small cells masked) ---\n")
+print_table_safe(k1$education3_h)
 cat("\n--- KHANDLE unweighted proportions ---\n")
 print(prop.table(table(k1$education3_h, useNA = "ifany")))
 
-cat("\n--- BRFSS unweighted counts ---\n")
-print(table(b1$education3_h, useNA = "ifany"))
+cat("\n--- BRFSS unweighted counts (small cells masked) ---\n")
+print_table_safe(b1$education3_h)
 cat("\n--- BRFSS weighted proportions (using brfss_sampwt_h) ---\n")
 brfss_edu_wtd <- tapply(b1$brfss_sampwt_h, b1$education3_h, sum, na.rm = TRUE)
 print(brfss_edu_wtd / sum(brfss_edu_wtd))
@@ -52,14 +52,14 @@ cat("\n====================================================================\n")
 cat("DIAGNOSTIC 2: Education x Race cross-tab (imp=1)\n")
 cat("====================================================================\n")
 
-cat("\n--- KHANDLE: education3_h by race (counts) ---\n")
-print(table(k1$race_summary_f, k1$education3_h, useNA = "ifany"))
+cat("\n--- KHANDLE: education3_h by race (counts, small cells masked) ---\n")
+print_table_safe(k1$race_summary_f, k1$education3_h)
 
 cat("\n--- KHANDLE: education3_h by race (row proportions) ---\n")
 print(round(prop.table(table(k1$race_summary_f, k1$education3_h), margin = 1), 3))
 
-cat("\n--- BRFSS: education3_h by race (counts) ---\n")
-print(table(b1$race_summary_f, b1$education3_h, useNA = "ifany"))
+cat("\n--- BRFSS: education3_h by race (counts, small cells masked) ---\n")
+print_table_safe(b1$race_summary_f, b1$education3_h)
 
 cat("\n====================================================================\n")
 cat("DIAGNOSTIC 3: Weight distribution by education level (KHANDLE only, imp=1)\n")
@@ -82,7 +82,7 @@ wt_by_edu <- k1 %>%
   )
 print(wt_by_edu)
 
-cat("\n--- sw_final summary by education3_h x race ---\n")
+cat("\n--- sw_final summary by education3_h x race (small cells masked) ---\n")
 wt_by_edu_race <- k1 %>%
   group_by(race_summary_f, education3_h) %>%
   summarise(
@@ -91,6 +91,10 @@ wt_by_edu_race <- k1 %>%
     median_wt = round(median(sw_final, na.rm = TRUE), 3),
     max_wt = round(max(sw_final, na.rm = TRUE), 3),
     .groups = "drop"
+  ) %>%
+  suppress_small_cells(
+    n_col = "n",
+    estimate_cols = c("mean_wt", "median_wt", "max_wt")
   )
 print(wt_by_edu_race, n = Inf)
 

@@ -299,12 +299,14 @@ make_mece_race <- function(df) {
         TRUE ~ NA_character_
       ),
       
-      # For edge-eligible rows only, turn on the corresponding domain flag
-      has_hisp  = if_else(edge_eligible & w1_summary_mapped == "Hispanic", TRUE, has_hisp),
-      has_white = if_else(edge_eligible & w1_summary_mapped == "White", TRUE, has_white),
-      has_black = if_else(edge_eligible & w1_summary_mapped == "Black", TRUE, has_black),
-      has_asian = if_else(edge_eligible & w1_summary_mapped == "Asian", TRUE, has_asian),
-      has_aian  = if_else(edge_eligible & w1_summary_mapped == "American Indian or Alaska Native", TRUE, has_aian),
+      # For edge-eligible rows only, turn on the corresponding domain flag.
+      # Guard with !is.na(w1_summary_mapped) so that an NA summary cannot
+      # overwrite an existing TRUE/FALSE flag with NA.
+      has_hisp  = if_else(edge_eligible & !is.na(w1_summary_mapped) & w1_summary_mapped == "Hispanic", TRUE, has_hisp),
+      has_white = if_else(edge_eligible & !is.na(w1_summary_mapped) & w1_summary_mapped == "White", TRUE, has_white),
+      has_black = if_else(edge_eligible & !is.na(w1_summary_mapped) & w1_summary_mapped == "Black", TRUE, has_black),
+      has_asian = if_else(edge_eligible & !is.na(w1_summary_mapped) & w1_summary_mapped == "Asian", TRUE, has_asian),
+      has_aian  = if_else(edge_eligible & !is.na(w1_summary_mapped) & w1_summary_mapped == "American Indian or Alaska Native", TRUE, has_aian),
       
       # Recompute domain count AFTER the possible patch
       n_nonhisp_races = as.integer(has_black) + as.integer(has_asian) + as.integer(has_aian) +
@@ -416,7 +418,21 @@ if (analysis_tag == "t16_update") {
   print(flagged)
 }
 
-# 5) Save compact race output for join
+# 5) Save compact race output for join. Alongside the top-level has_*
+# domain flags, also surface the per-ethnicity indicators needed for
+# Hispanic and Asian subgroup analyses. Names mirror the BRFSS side so
+# the harmonization step can use parallel columns in both sources.
+#
+# Hispanic subgroups:   W1_ETHNICITY_4 Mexican, _5 Central/South American,
+#                       _6 Puerto Rican, _7 Cuban, _8 Other Latino/Hispanic
+# Asian subgroups:      W1_ETHNICITY_9 South Asian (Indian/Pakistani),
+#                       _10 Chinese, _11 Japanese, _12 Filipino,
+#                       _13 Other Southeast Asian (Cambodian/Laotian/etc.)
+pick1_int <- function(x) {
+  v <- suppressWarnings(as.numeric(x))
+  v[is.na(v)] <- 0
+  as.integer(v == 1)
+}
 khandle_race_out <- khandle_race_final %>%
   dplyr::transmute(
     STUDYID = as.character(STUDYID),
@@ -425,7 +441,19 @@ khandle_race_out <- khandle_race_final %>%
     n_nonhisp_races,
     race_mece,
     race_mece_brfss5,
-    race_mece_source
+    race_mece_source,
+    # Hispanic origin indicators (0/1)
+    kh_hisp_mexican     = pick1_int(W1_ETHNICITY_4),
+    kh_hisp_csamer      = pick1_int(W1_ETHNICITY_5),
+    kh_hisp_prican      = pick1_int(W1_ETHNICITY_6),
+    kh_hisp_cuban       = pick1_int(W1_ETHNICITY_7),
+    kh_hisp_otherlatino = pick1_int(W1_ETHNICITY_8),
+    # Asian subgroup indicators (0/1)
+    kh_asian_south      = pick1_int(W1_ETHNICITY_9),
+    kh_asian_chinese    = pick1_int(W1_ETHNICITY_10),
+    kh_asian_japanese   = pick1_int(W1_ETHNICITY_11),
+    kh_asian_filipino   = pick1_int(W1_ETHNICITY_12),
+    kh_asian_othersea   = pick1_int(W1_ETHNICITY_13)
   )
 
 # 6) Attach to khandle_raw and save full dataset

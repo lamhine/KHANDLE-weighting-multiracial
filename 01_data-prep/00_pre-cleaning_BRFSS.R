@@ -56,6 +56,144 @@ if (length(tags_to_run) == 0) {
 
 # to_num() is provided by R/utils.R via config
 
+#####################################################
+# Multiracial subgroup support
+#
+# _MRACE1 / _MRACE2 collapse everyone endorsing 2+ race domains into a single
+# "Multiracial" bucket (code 7 for 2014-2021, code 6 for 2022). To support
+# subgroup-level analyses (e.g., Black-White vs Asian-White), we need to
+# know which specific domains each respondent endorsed. BRFSS keeps those
+# in the per-response array MRACE1..MRACE6 (one position per selection,
+# code 7 = no further response, 77/99 = DK/refused), or in the ASCII-string
+# variable MRACASC1. We extract into has_white_b, has_black_b, has_asian_b,
+# has_aian_b, has_nhpi_b, has_other_b to mirror KHANDLE's has_* flags.
+#
+# Response codes (unchanged across the LLCP years we use):
+#   1 White, 2 Black/African American, 3 American Indian/Alaska Native,
+#   4 Asian, 5 Native Hawaiian/Other Pacific Islander, 6 Other race,
+#   7 No further response (sentinel), 77 Don't know, 99 Refused
+#####################################################
+
+#' Classify the Asian subgroup of a BRFSS respondent from the MRACASC
+#' ASCII string. Returns a character vector:
+#'   "Chinese"      (code 42),
+#'   "Filipino"     (code 43),
+#'   "Japanese"     (code 44),
+#'   "South Asian"  (code 41),
+#'   "Asian NEC"    (any of 40/45/46/47 and no named subgroup above),
+#'   NA             (no Asian code present).
+#' Named subgroup priority follows order above when a respondent reports
+#' multiple sub-Asian codes (rare).
+extract_brfss_asian_subgroup <- function(df, year) {
+  n <- nrow(df)
+  out <- rep(NA_character_, n)
+  ascii_name <- if (year == 2022) "MRACASC2" else "MRACASC1"
+  if (!(ascii_name %in% names(df))) return(out)
+
+  s <- as.character(df[[ascii_name]])
+  s[is.na(s)] <- ""
+  for (i in seq_len(n)) {
+    x <- s[i]
+    if (!nzchar(x)) next
+    k <- nchar(x) %/% 2L
+    if (k == 0) next
+    codes <- substring(x, seq(1, 2 * k, by = 2), seq(2, 2 * k, by = 2))
+    if (!any(c("40","41","42","43","44","45","46","47") %in% codes)) next
+    out[i] <- if ("42" %in% codes) "Chinese"
+      else if ("43" %in% codes) "Filipino"
+      else if ("44" %in% codes) "Japanese"
+      else if ("41" %in% codes) "South Asian"
+      else "Asian NEC"
+  }
+  out
+}
+
+extract_brfss_domain_flags <- function(df, year) {
+  n <- nrow(df)
+  flags <- tibble::tibble(
+    has_white_b = rep(NA, n),
+    has_black_b = rep(NA, n),
+    has_aian_b  = rep(NA, n),
+    has_asian_b = rep(NA, n),
+    has_nhpi_b  = rep(NA, n),
+    has_other_b = rep(NA, n)
+  )
+
+  # BRFSS public-use files for 2019-2023 drop the per-response MRACE2-MRACE6
+  # columns (only MRACE1 remains, holding the first race selected), so the
+  # only reliable source of the full multi-race set is the ASCII-concatenated
+  # variable MRACASC1 (2019-2021, 2023) or MRACASC2 (2022). Each value is a
+  # left-concatenated string of 2-digit codes:
+  #   10 White,
+  #   20 Black,
+  #   30 American Indian / Alaska Native,
+  #   40 Asian + 41 Asian Indian / 42 Chinese / 43 Filipino / 44 Japanese /
+  #     45 Korean / 46 Vietnamese / 47 Other Asian,
+  #   50 Native Hawaiian + 51 Native Hawaiian / 52 Guamanian / 53 Samoan /
+  #     54 Other Pacific Islander,
+  #   60 Other race,
+  #   77/88/99 Refused / Don't know.
+  # Example: "102030" = White + Black + AI/AN; "2043" = Black + Filipino
+  # (which still counts as Black + Asian).
+  # Parse by splitting the string into successive 2-character codes and
+  # mapping each to a domain. This correctly recognizes sub-Asian (41-47)
+  # and sub-NHPI (51-54) codes that a fixed-substring search on "40"/"50"
+  # would miss.
+  ascii_name <- if (year == 2022) "MRACASC2" else "MRACASC1"
+  if (!(ascii_name %in% names(df))) {
+    warning(
+      "No MRACASC1/MRACASC2 variable present for YEAR=", year,
+      "; Multiracial subgroup flags will be NA for this year.",
+      immediate. = TRUE
+    )
+    attr(flags, "source") <- "none"
+    return(flags)
+  }
+
+  s <- as.character(df[[ascii_name]])
+  s[is.na(s)] <- ""
+
+  split_codes <- function(x) {
+    if (!nzchar(x)) return(character(0))
+    k <- nchar(x) %/% 2L
+    if (k == 0) return(character(0))
+    substring(x, seq(1, 2 * k, by = 2), seq(2, 2 * k, by = 2))
+  }
+
+  codes_list <- lapply(s, split_codes)
+  domain_of <- function(code) {
+    dplyr::case_when(
+      code == "10"                                 ~ "white",
+      code == "20"                                 ~ "black",
+      code == "30"                                 ~ "aian",
+      code %in% c("40", "41", "42", "43",
+                  "44", "45", "46", "47")          ~ "asian",
+      code %in% c("50", "51", "52", "53", "54")    ~ "nhpi",
+      code == "60"                                 ~ "other",
+      TRUE                                          ~ NA_character_
+    )
+  }
+
+  flags$has_white_b <- vapply(codes_list,
+    function(cs) any(domain_of(cs) == "white", na.rm = TRUE), logical(1))
+  flags$has_black_b <- vapply(codes_list,
+    function(cs) any(domain_of(cs) == "black", na.rm = TRUE), logical(1))
+  flags$has_aian_b  <- vapply(codes_list,
+    function(cs) any(domain_of(cs) == "aian",  na.rm = TRUE), logical(1))
+  flags$has_asian_b <- vapply(codes_list,
+    function(cs) any(domain_of(cs) == "asian", na.rm = TRUE), logical(1))
+  flags$has_nhpi_b  <- vapply(codes_list,
+    function(cs) any(domain_of(cs) == "nhpi",  na.rm = TRUE), logical(1))
+  flags$has_other_b <- vapply(codes_list,
+    function(cs) any(domain_of(cs) == "other", na.rm = TRUE), logical(1))
+
+  # Rows with an empty / refuse-only ASCII string get NA across the board.
+  empty <- s == "" | s == "77" | s == "88" | s == "99"
+  for (col in names(flags)) flags[[col]][empty] <- NA
+  attr(flags, "source") <- paste0("ascii:", ascii_name)
+  flags
+}
+
 harmonize_types_for_bind <- function(dfs) {
   all_names <- sort(unique(unlist(lapply(dfs, names))))
   class_map <- lapply(all_names, function(v) {
@@ -166,8 +304,24 @@ for (tag in tags_to_run) {
         # For all other years:
         #   - 7 = Multiracial
         #   - 6 = Other
-        MRACE_CODE = to_num(.data[[race_var]])
+        MRACE_CODE = to_num(.data[[race_var]]),
+
+        # HISPANC3 is the BRFSS Hispanic origin subgroup (1 Mexican,
+        # 2 Puerto Rican, 3 Cuban, 4 Other Hispanic). Available all
+        # years. Only populated for Hispanic respondents.
+        HISP_ORIGIN = if ("HISPANC3" %in% names(df))
+          to_num(.data[["HISPANC3"]]) else NA_real_
       )
+
+    # Multi-race domain flags for subgroup analysis
+    domain_flags <- extract_brfss_domain_flags(df, y)
+    message("  YEAR=", y, " subgroup flags source: ", attr(domain_flags, "source"))
+    df <- dplyr::bind_cols(df, domain_flags)
+
+    # BRFSS Asian subgroup label (from MRACASC parsing). Carried through
+    # cleaning and MI so harmonization can place each BRFSS Asian row in
+    # the right subgroup stratum.
+    df$asian_subgroup_b <- extract_brfss_asian_subgroup(df, y)
     
     # english_interview:
     # - used ONLY for t10_replication (2014–2018)

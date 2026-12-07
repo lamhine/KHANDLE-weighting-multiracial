@@ -40,7 +40,16 @@ vars_keep_required <- c(
   "STUDYID",
   "W1_INTERVIEW_AGE",
   "W1_D_GENDER",
-  "race_mece_brfss5"
+  "race_mece_brfss5",
+  # Race-domain flags for Multiracial subgroup analysis (set in
+  # 02_clean_KHANDLE_race.R). Lower-cased on name standardization below.
+  "has_hisp", "has_black", "has_asian", "has_white", "has_aian", "has_other",
+  # Hispanic origin indicators (0/1)
+  "kh_hisp_mexican", "kh_hisp_csamer", "kh_hisp_prican",
+  "kh_hisp_cuban",   "kh_hisp_otherlatino",
+  # Asian subgroup indicators (0/1)
+  "kh_asian_south", "kh_asian_chinese", "kh_asian_japanese",
+  "kh_asian_filipino", "kh_asian_othersea"
 )
 
 vars_keep_optional <- c(

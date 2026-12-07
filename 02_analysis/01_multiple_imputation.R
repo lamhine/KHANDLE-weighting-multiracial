@@ -66,8 +66,14 @@ disable_if_single_level <- function(dat, vars, method) {
 # Global MI settings
 #------------------------------------------------------------------
 
-m_imps <- 20
-maxit  <- 10
+# m = 40 to match Hayes-Larson et al. (2022) and support the subgroup
+# analysis. maxit = 10 keeps the per-imputation iteration budget stable.
+# Env var overrides exist for quick verification runs (e.g. MI_M=4, MI_MAXIT=2).
+m_imps <- as.integer(Sys.getenv("MI_M",     unset = "40"))
+maxit  <- as.integer(Sys.getenv("MI_MAXIT", unset = "10"))
+if (!is.finite(m_imps) || m_imps < 2) m_imps <- 40L
+if (!is.finite(maxit)  || maxit  < 1) maxit  <- 10L
+message("MI config: m_imps = ", m_imps, ", maxit = ", maxit)
 seed   <- 20260112
 default_method <- c("pmm", "pmm", "pmm", "pmm")
 
@@ -224,6 +230,34 @@ khandle_pmm <- complete(k_mids, action = "long", include = FALSE) %>%
   as_tibble() %>%
   rename(imp = .imp)
 
+# Carry subgroup columns through MI unchanged by joining on studyid.
+# These are structural flags/indicators (we never want to impute them),
+# so we keep them out of the mice input and attach them to every imputed
+# row. The join covers:
+#   * Multiracial domain flags: has_hisp/has_black/has_asian/has_white/
+#     has_aian/has_other -> used by make_multiracial_subgroup()
+#   * Hispanic origin indicators: kh_hisp_mexican/csamer/prican/cuban/
+#     otherlatino -> used by make_hispanic_subgroup()
+#   * Asian subgroup indicators: kh_asian_south/chinese/japanese/
+#     filipino/othersea -> used by make_asian_subgroup()
+khandle_subgroup_cols <- intersect(
+  c("has_hisp", "has_black", "has_asian", "has_white", "has_aian", "has_other",
+    "kh_hisp_mexican", "kh_hisp_csamer", "kh_hisp_prican",
+    "kh_hisp_cuban",   "kh_hisp_otherlatino",
+    "kh_asian_south",  "kh_asian_chinese", "kh_asian_japanese",
+    "kh_asian_filipino", "kh_asian_othersea"),
+  names(khandle_clean)
+)
+if (length(khandle_subgroup_cols) > 0) {
+  k_flags <- khandle_clean %>%
+    dplyr::transmute(studyid = as.character(studyid),
+                     dplyr::across(dplyr::all_of(khandle_subgroup_cols)))
+  khandle_pmm <- khandle_pmm %>% dplyr::left_join(k_flags, by = "studyid")
+} else {
+  message("KHANDLE subgroup indicators not in cleaned data; subgroup ",
+          "analysis unavailable for this tag.")
+}
+
 #------------------------------------------------------------------
 # BRFSS: variables to impute (harmonizable only, minimal model)
 # Decision: DO IMPUTE hhsize_v2 for t16 (do not reconstruct).
@@ -359,6 +393,32 @@ b_mids <- mice(
 brfss_pmm <- complete(b_mids, action = "long", include = FALSE) %>%
   as_tibble() %>%
   rename(imp = .imp)
+
+# Carry BRFSS subgroup columns through MI unchanged by joining on .id
+# (the row index of b_in, 1-indexed). brfss_clean rows must still align
+# with b_in rows at this point (no row additions/removals between them).
+# Covers Multiracial domain flags (has_*_b) and Hispanic origin
+# (hisp_origin from HISPANC3).
+brfss_subgroup_cols <- intersect(
+  c("has_white_b", "has_black_b", "has_aian_b",
+    "has_asian_b", "has_nhpi_b", "has_other_b",
+    "hisp_origin", "asian_subgroup_b"),
+  names(brfss_clean)
+)
+if (length(brfss_subgroup_cols) > 0) {
+  if (nrow(brfss_clean) != nrow(b_in)) {
+    stop(".id row-alignment broken: brfss_clean has ", nrow(brfss_clean),
+         " rows but b_in has ", nrow(b_in),
+         ". Rebuild the pipeline so the two stay aligned.")
+  }
+  b_flags <- brfss_clean %>%
+    dplyr::select(dplyr::all_of(brfss_subgroup_cols)) %>%
+    dplyr::mutate(.id = dplyr::row_number())
+  brfss_pmm <- brfss_pmm %>% dplyr::left_join(b_flags, by = ".id")
+} else {
+  message("BRFSS subgroup indicators not in cleaned data; subgroup ",
+          "analysis unavailable for this tag.")
+}
 
 #------------------------------------------------------------------
 # Save artifacts

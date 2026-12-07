@@ -18,43 +18,9 @@ suppressPackageStartupMessages({
   library(tidyr)
 })
 
-# --- Helper functions ---
-
-ci95 <- function(est, se, z = 1.96) {
-  tibble(ci_lo = est - z * se, ci_hi = est + z * se)
-}
-
-first_existing <- function(paths, required = TRUE, label = NULL) {
-  ok <- paths[file.exists(paths)]
-  if (length(ok) > 0) return(ok[1])
-  if (required) stop("Could not find required ", label %||% "file")
-  NA_character_
-}
-
-find_by_pattern <- function(dir, pattern, required = TRUE, label = NULL) {
-  hits <- list.files(dir, pattern = pattern, full.names = TRUE)
-  if (length(hits) > 0) return(hits[1])
-  if (required) stop("Could not find required ", label %||% "file", " in ", dir)
-  NA_character_
-}
-
-read_iosw_outputs <- function(tag, processed_parent_dir) {
-  p <- file.path(processed_parent_dir, tag)
-  files <- c(
-    overall = paste0("04_iosw_results_overall_", tag, ".rds"),
-    byrace  = paste0("04_iosw_results_by_race_", tag, ".rds"),
-    std     = paste0("04_iosw_results_standardized_", tag, ".rds"),
-    prpd    = paste0("04_iosw_results_pr_pd_", tag, ".rds")
-  )
-  paths <- setNames(file.path(p, files), names(files))
-  list(
-    overall = readRDS(paths["overall"]),
-    byrace  = readRDS(paths["byrace"]),
-    std     = readRDS(paths["std"]),
-    prpd    = readRDS(paths["prpd"]),
-    dir     = p
-  )
-}
+# ci95(), first_existing(), find_by_pattern(), read_iosw_outputs(),
+# read_covbal_overall_list(), compute_prpd_by_imp(), summarise_prpd()
+# are provided by R/analysis_helpers.R via config.
 
 # --- Load results for active analysis_tag ---
 
@@ -103,37 +69,8 @@ get_race <- function(r) {
 Generalizability weighting substantially improved overall covariate balance (Figure 1).
 
 ```{r figure1, fig.cap="**Figure 1.** Marginal covariate balance (standardized mean differences) between Kaiser Healthy Aging and Diverse Life Experiences (KHANDLE) and California Behavioral Risk Factor Surveillance System (CA-BRFSS), shown for unweighted and after applying weights to KHANDLE."}
-# Read overall covbal (true overall SMD, not averaged by-race)
-read_covbal <- function(tag_dir) {
-  prefixes <- c("03", "04")
-
-  # Prefer true overall files
-  unw_path <- first_existing(
-    file.path(tag_dir, paste0(prefixes, "_covbal_unweighted_overall_by_imp.rds")),
-    required = FALSE
-  )
-  wt_path <- first_existing(
-    file.path(tag_dir, paste0(prefixes, "_covbal_weighted_overall_by_imp.rds")),
-    required = FALSE
-  )
-
-  if (!is.na(unw_path) && !is.na(wt_path)) {
-    return(list(unw = readRDS(unw_path), wt = readRDS(wt_path)))
-  }
-
-  # Fallback to by-race
-  unw_path <- first_existing(
-    file.path(tag_dir, paste0(prefixes, "_covbal_unweighted_by_imp.rds")),
-    required = TRUE, label = "covbal unweighted"
-  )
-  wt_path <- first_existing(
-    file.path(tag_dir, paste0(prefixes, "_covbal_weighted_by_imp.rds")),
-    required = TRUE, label = "covbal weighted"
-  )
-  list(unw = readRDS(unw_path), wt = readRDS(wt_path))
-}
-
-covbal <- read_covbal(tag_dir)
+covbal <- read_covbal_overall_list(tag_dir)
+if (is.null(covbal)) stop("Covariate balance stacks not found for tag ", tag)
 
 bind_covbal <- function(covbal_list, label) {
   out <- lapply(names(covbal_list), function(k) {
@@ -238,80 +175,8 @@ dat_harm <- readRDS(harm_path)
 
 outcome_var <- "cogimp_prob_fin_dx"
 
-# Compute per-imputation PR/PD with SEs
-dat_wts <- dat_wts %>%
-  mutate(
-    race_summary_f = factor(race_summary_h, levels = 1:5, labels = ALLOWED_RACE5),
-    agecat_h = make_agecat(age_h)
-  )
-dat_harm <- dat_harm %>% mutate(agecat_h = make_agecat(age_h))
-
-std_pops <- compute_std_populations(dat_harm)
-
-imps <- sort(unique(dat_wts$imp_h[!is.na(dat_wts$imp_h)]))
-
-prpd_out <- lapply(imps, function(j) {
-  d <- dat_wts %>% filter(imp_h == j, brfss_h == 0)
-  if (nrow(d) == 0) return(NULL)
-
-  cells_unw <- d %>%
-    filter(!is.na(agecat_h), !is.na(male_h)) %>%
-    group_by(race_summary_f, agecat_h, male_h) %>%
-    summarise(est = umean_se(.data[[outcome_var]])["est"],
-              se  = umean_se(.data[[outcome_var]])["se"], .groups = "drop")
-  std_unw <- standardize_from_cells_with_se(cells_unw, std_pops$khandle_std)
-
-  cells_wt <- d %>%
-    filter(!is.na(agecat_h), !is.na(male_h)) %>%
-    group_by(race_summary_f, agecat_h, male_h) %>%
-    summarise(est = wmean_se(.data[[outcome_var]], sw_final)["est"],
-              se  = wmean_se(.data[[outcome_var]], sw_final)["se"], .groups = "drop")
-  std_wt <- standardize_from_cells_with_se(cells_wt, std_pops$brfss_std)
-
-  ref_unw <- std_unw %>% filter(race_summary_f == REF_RACE)
-  ref_wt  <- std_wt  %>% filter(race_summary_f == REF_RACE)
-  if (nrow(ref_unw) == 0 || nrow(ref_wt) == 0) return(NULL)
-
-  make_prpd <- function(std_df, ref_row, series_label) {
-    p_ref <- ref_row$est_std[1]; se_ref <- ref_row$se_std[1]
-    std_df %>% mutate(
-      imp_h = j, series = series_label,
-      PR = est_std / p_ref, PD = est_std - p_ref,
-      se_PD = sqrt(se_std^2 + se_ref^2),
-      se_PR = sqrt((se_std^2)/(p_ref^2) + ((est_std^2)*(se_ref^2))/(p_ref^4))
-    ) %>% select(imp_h, race_summary_f, series, PR, PD, se_PR, se_PD)
-  }
-
-  bind_rows(
-    make_prpd(std_unw, ref_unw, "Unweighted KHANDLE"),
-    make_prpd(std_wt,  ref_wt,  "Generalized to BRFSS (weighted)")
-  )
-}) %>% bind_rows()
-
-# Summarise with Rubin's rules
-prpd_summary <- prpd_out %>%
-  mutate(
-    race = as.character(race_summary_f),
-    comparison = paste0(race, " vs ", REF_RACE),
-    series = factor(series, levels = c("Unweighted KHANDLE", "Generalized to BRFSS (weighted)"))
-  ) %>%
-  filter(race != REF_RACE) %>%
-  pivot_longer(cols = c(PR, PD, se_PR, se_PD), names_to = "name", values_to = "value") %>%
-  mutate(
-    measure = case_when(name %in% c("PR", "se_PR") ~ "PR", name %in% c("PD", "se_PD") ~ "PD"),
-    field   = case_when(name %in% c("PR", "PD") ~ "est", name %in% c("se_PR", "se_PD") ~ "se")
-  ) %>%
-  filter(!is.na(measure), !is.na(field)) %>%
-  select(-name) %>%
-  pivot_wider(names_from = field, values_from = value) %>%
-  group_by(series, race, comparison, measure) %>%
-  summarise(rubin_combine(est = est, se = se), .groups = "drop") %>%
-  bind_cols(ci95(.$est, .$se)) %>%
-  mutate(
-    est_plot = if_else(measure == "PD", 100 * est, est),
-    lo_plot  = if_else(measure == "PD", 100 * ci_lo, ci_lo),
-    hi_plot  = if_else(measure == "PD", 100 * ci_hi, ci_hi)
-  )
+prpd_out     <- compute_prpd_by_imp(dat_wts, dat_harm, outcome_var)
+prpd_summary <- summarise_prpd(prpd_out, tag = tag)
 
 # Plot
 desired <- c("Asian vs White", "Black vs White", "Hispanic vs White", "Multiracial vs White")

@@ -1,11 +1,11 @@
 ---
 format:
   docx:
-    reference-doc: "/Users/lamhine/GitHub/manuscript-templates/manuscript-reference.docx"
+    reference-doc: "/Users/lamhine/GitHub/templates/manuscript-reference.docx"
     number-sections: false
     fig-dpi: 300
 bibliography: references.bib
-csl: "/Users/lamhine/GitHub/manuscript-templates/american-medical-association.csl"
+csl: "/Users/lamhine/GitHub/templates/american-medical-association.csl"
 link-citations: false
 link-bibliography: false
 execute:
@@ -22,168 +22,137 @@ knitr:
 #| include: false
 
 library(dplyr)
-library(tidyr)
 library(here)
 library(flextable)
-library(tibble)
 
 source(here("config", "config.R"))
 
 # --- Formatters ---
+# Two variants for prevalence/PR/PD:
+#   fmt_*       for standalone use: "21.8% (95% CI: 19.1-24.7)"
+#   fmt_*_in    for use inside parentheses (avoids double parens):
+#                "21.8%, 95% CI: 19.1-24.7"
+fmt_pct    <- function(e, l, h) sprintf("%.1f%% (95%% CI: %.1f-%.1f)", e, l, h)
+fmt_pct_in <- function(e, l, h) sprintf("%.1f%%, 95%% CI: %.1f-%.1f",   e, l, h)
+fmt_pr     <- function(e, l, h) sprintf("%.2f (95%% CI: %.2f-%.2f)",   e, l, h)
+fmt_pr_in  <- function(e, l, h) sprintf("%.2f, 95%% CI: %.2f-%.2f",    e, l, h)
+# PD uses "to" since values can be negative
+fmt_pd     <- function(e, l, h) sprintf("%+.1f (95%% CI: %+.1f to %+.1f)", e, l, h)
+fmt_pd_in  <- function(e, l, h) sprintf("%+.1f, 95%% CI: %+.1f to %+.1f",  e, l, h)
+fmt_n <- function(n) format(n, big.mark = ",")
 
-fmt_pct <- function(est, lo, hi) {
-  paste0(sprintf("%.1f", est), "% (95% CI: ",
-         sprintf("%.1f", lo), "%, ", sprintf("%.1f", hi), "%)")
-}
-
-fmt_pr <- function(est, lo, hi) {
-  paste0(sprintf("%.2f", est), " (95% CI: ",
-         sprintf("%.2f", lo), ", ", sprintf("%.2f", hi), ")")
-}
-
-fmt_pd <- function(est, lo, hi) {
-  paste0(sprintf("%.1f", est), " pp (95% CI: ",
-         sprintf("%.1f", lo), ", ", sprintf("%.1f", hi), ")")
-}
-
-fmt_n    <- function(n) format(n, big.mark = ",")
-fmt_pctn <- function(p) sprintf("%.1f", 100 * p)
-
-# --- Load IOSW outputs ---
+# --- Load primary (5-cat) and secondary (16-cat) results ---
 
 tag     <- analysis_tag
 tag_dir <- file.path(processed_data_parent_dir, tag)
 
-res <- list(
-  overall = readRDS(file.path(tag_dir, paste0("04_iosw_results_overall_",     tag, ".rds"))),
-  byrace  = readRDS(file.path(tag_dir, paste0("04_iosw_results_by_race_",     tag, ".rds"))),
-  std     = readRDS(file.path(tag_dir, paste0("04_iosw_results_standardized_", tag, ".rds"))),
-  prpd    = readRDS(file.path(tag_dir, paste0("04_iosw_results_pr_pd_",       tag, ".rds")))
-)
-
-# --- Sample sizes from harmonized data (imp_h == 1 deduplicates) ---
+res5  <- readRDS(file.path(tag_dir, paste0("04_iosw_results_", tag, "_5cat.rds")))
+res16 <- readRDS(file.path(tag_dir, paste0("04_iosw_results_", tag, "_16cat.rds")))
 
 dat_harm <- readRDS(file.path(tag_dir, "02_khandle_brfss_harmonized.rds"))
-dat_wts  <- readRDS(file.path(tag_dir, "03_khandle_brfss_harmonized_weights.rds"))
+if (!("race_summary_f"  %in% names(dat_harm))) dat_harm <- add_race_factor(dat_harm)
+if (!("race_combined_f" %in% names(dat_harm))) dat_harm <- add_race_combined_factor(dat_harm)
 
 sample_slice <- dat_harm %>% filter(imp_h == 1)
+n_khandle    <- sample_slice %>% filter(brfss_h == 0) %>% nrow()
+n_brfss      <- sample_slice %>% filter(brfss_h == 1) %>% nrow()
 
-n_khandle <- sample_slice %>% filter(brfss_h == 0) %>% nrow()
-n_brfss   <- sample_slice %>% filter(brfss_h == 1) %>% nrow()
+n_by_5cat <- sample_slice %>% filter(brfss_h == 0, !is.na(race_summary_f)) %>%
+  count(race_summary_f) %>% transmute(stratum = as.character(race_summary_f), n_khandle = n)
+n_by_16cat <- sample_slice %>% filter(brfss_h == 0, !is.na(race_combined_f)) %>%
+  count(race_combined_f) %>% transmute(stratum = as.character(race_combined_f), n_khandle = n)
 
-n_mr_khandle <- sample_slice %>% filter(brfss_h == 0, race_summary_h == 5) %>% nrow()
-n_mr_brfss   <- sample_slice %>% filter(brfss_h == 1, race_summary_h == 5) %>% nrow()
-
-pct_mr_khandle <- n_mr_khandle / n_khandle
-pct_mr_brfss   <- n_mr_brfss   / n_brfss
-
-# --- Overall + by-race prevalence (weighted, on percentage scale) ---
-
-overall_wtd <- res$overall %>%
-  filter(stat == "Overall_weighted") %>%
-  mutate(est_pct = 100 * est,
-         lo_pct  = 100 * (est - 1.96 * se),
-         hi_pct  = 100 * (est + 1.96 * se))
-
-byrace_wtd <- res$byrace %>%
-  filter(stat == "By_race_weighted") %>%
-  mutate(est_pct = 100 * est,
-         lo_pct  = 100 * (est - 1.96 * se),
-         hi_pct  = 100 * (est + 1.96 * se))
-
-get_race <- function(r) {
-  row <- byrace_wtd %>% filter(race == r)
-  fmt_pct(row$est_pct, row$lo_pct, row$hi_pct)
-}
-
-# --- Standardized PR/PD with delta-method SEs, MI-combined ---
-
-dat_wts <- dat_wts %>%
+cell_sum_16 <- sample_slice %>%
+  filter(brfss_h == 0, !is.na(race_combined_f), !is.na(male_h), !is.na(age_h)) %>%
+  mutate(agecat = make_agecat(age_h)) %>% filter(!is.na(agecat)) %>%
+  group_by(race_combined_f, agecat, male_h) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(race_combined_f) %>%
+  summarise(cells_filled = n(), cells_with_n_lt_3 = sum(n < 3), .groups = "drop") %>%
   mutate(
-    race_summary_f = factor(race_summary_h, levels = 1:5, labels = ALLOWED_RACE5),
-    agecat_h       = make_agecat(age_h)
-  )
-dat_harm <- dat_harm %>% mutate(agecat_h = make_agecat(age_h))
-
-std_pops    <- compute_std_populations(dat_harm)
-outcome_var <- "cogimp_prob_fin_dx"
-imps        <- sort(unique(dat_wts$imp_h[!is.na(dat_wts$imp_h)]))
-
-prpd_perimp <- lapply(imps, function(j) {
-  d <- dat_wts %>% filter(imp_h == j, brfss_h == 0)
-  if (nrow(d) == 0) return(NULL)
-
-  cells <- d %>%
-    filter(!is.na(agecat_h), !is.na(male_h)) %>%
-    group_by(race_summary_f, agecat_h, male_h) %>%
-    summarise(
-      est = wmean_se(.data[[outcome_var]], sw_final)["est"],
-      se  = wmean_se(.data[[outcome_var]], sw_final)["se"],
-      .groups = "drop"
-    )
-  std <- standardize_from_cells_with_se(cells, std_pops$brfss_std)
-
-  ref <- std %>% filter(race_summary_f == REF_RACE)
-  if (nrow(ref) == 0) return(NULL)
-
-  p_ref  <- ref$est_std[1]
-  se_ref <- ref$se_std[1]
-
-  std %>%
-    mutate(
-      imp_h = j,
-      PR    = est_std / p_ref,
-      PD    = est_std - p_ref,
-      se_PR = sqrt((se_std^2) / (p_ref^2) +
-                   ((est_std^2) * (se_ref^2)) / (p_ref^4)),
-      se_PD = sqrt(se_std^2 + se_ref^2)
-    ) %>%
-    select(imp_h, race_summary_f, PR, PD, se_PR, se_PD)
-}) %>% bind_rows()
-
-prpd_combined <- prpd_perimp %>%
-  filter(as.character(race_summary_f) != REF_RACE) %>%
-  pivot_longer(cols = c(PR, PD, se_PR, se_PD),
-               names_to = "name", values_to = "value") %>%
-  mutate(
-    measure = if_else(name %in% c("PR", "se_PR"), "PR", "PD"),
-    field   = if_else(name %in% c("PR", "PD"),    "est", "se")
-  ) %>%
-  select(-name) %>%
-  pivot_wider(names_from = field, values_from = value) %>%
-  group_by(race_summary_f, measure) %>%
-  summarise(rubin_combine(est, se), .groups = "drop") %>%
-  mutate(
-    ci_lo = est - 1.96 * se,
-    ci_hi = est + 1.96 * se
+    reporting_mode = if_else(cells_filled == 6 & cells_with_n_lt_3 == 0,
+                             "standardized", "crude"),
+    stratum = as.character(race_combined_f)
   )
 
-get_pr <- function(r) {
-  row <- prpd_combined %>% filter(race_summary_f == r, measure == "PR")
-  fmt_pr(row$est, row$ci_lo, row$ci_hi)
+# --- Primary (5-cat) accessors ---
+
+get5 <- function(estimand, stratum,
+                 kind = c("prev", "pr", "pd",
+                          "prev_in", "pr_in", "pd_in")) {
+  kind <- match.arg(kind)
+  row <- res5 %>% filter(estimand == !!estimand, stratum == !!stratum)
+  if (nrow(row) == 0) return("not reportable")
+  switch(kind,
+    prev    = fmt_pct(row$pct_point, row$pct_lo, row$pct_hi),
+    prev_in = fmt_pct_in(row$pct_point, row$pct_lo, row$pct_hi),
+    pr      = fmt_pr(row$est, row$lo, row$hi),
+    pr_in   = fmt_pr_in(row$est, row$lo, row$hi),
+    pd      = fmt_pd(row$pct_point, row$pct_lo, row$pct_hi),
+    pd_in   = fmt_pd_in(row$pct_point, row$pct_lo, row$pct_hi)
+  )
+}
+prev5     <- function(s) get5("std_brfss_by_race", s, "prev")
+prev5_in  <- function(s) get5("std_brfss_by_race", s, "prev_in")
+pr5       <- function(s) get5("pr_std_vs_ref",    s, "pr")
+pr5_in    <- function(s) get5("pr_std_vs_ref",    s, "pr_in")
+pd5       <- function(s) get5("pd_std_vs_ref",    s, "pd")
+pd5_in    <- function(s) get5("pd_std_vs_ref",    s, "pd_in")
+overall_prev <- function() {
+  r <- res5 %>% filter(stratum == "Overall", estimand == "weighted_overall")
+  fmt_pct(r$pct_point, r$pct_lo, r$pct_hi)
 }
 
-get_pd <- function(r) {
-  row <- prpd_combined %>% filter(race_summary_f == r, measure == "PD")
-  fmt_pd(100 * row$est, 100 * row$ci_lo, 100 * row$ci_hi)
+# --- Secondary (16-cat) accessors with mixed-mode selection ---
+
+get16 <- function(stratum, kind = c("prev", "pr", "pd")) {
+  kind <- match.arg(kind)
+  mode <- cell_sum_16$reporting_mode[cell_sum_16$stratum == stratum]
+  n_k  <- n_by_16cat$n_khandle[n_by_16cat$stratum == stratum]
+  if (length(n_k) == 0 || is.na(n_k) || n_k < MIN_CELL_N) {
+    return(paste0("not reportable (KHANDLE n < ", MIN_CELL_N, ")"))
+  }
+  est_name <- if (length(mode) > 0 && mode == "standardized") "std_brfss_by_race"
+              else "weighted_by_race"
+  row <- res16 %>% filter(estimand == est_name, stratum == !!stratum)
+  if (nrow(row) == 0) return("not reportable")
+  if (kind == "prev") return(fmt_pct(row$pct_point, row$pct_lo, row$pct_hi))
+}
+prev16 <- function(s) get16(s, "prev")
+
+# --- Balance stats for Results narrative ---
+
+balance_summary <- tryCatch({
+  unw <- readRDS(file.path(processed_data_dir, "03_covbal_unweighted_overall_by_imp_5cat.rds"))
+  wt  <- readRDS(file.path(processed_data_dir, "03_covbal_weighted_overall_by_imp_5cat.rds"))
+  mn_u <- mean(abs(dplyr::bind_rows(unw)$std.eff.sz), na.rm = TRUE)
+  mn_w <- mean(abs(dplyr::bind_rows(wt)$std.eff.sz),  na.rm = TRUE)
+  rg_u <- range(abs(dplyr::bind_rows(unw)$std.eff.sz), na.rm = TRUE)
+  rg_w <- range(abs(dplyr::bind_rows(wt)$std.eff.sz),  na.rm = TRUE)
+  list(mean_unw = mn_u, range_unw = rg_u, mean_wt = mn_w, range_wt = rg_w)
+}, error = function(e) NULL)
+balance_sentence <- function() {
+  if (is.null(balance_summary)) return("[balance stats unavailable]")
+  sprintf(
+    "After weighting, the mean absolute standardized mean difference across covariates was %.2f (range: %.2f-%.2f), compared with %.2f (range: %.2f-%.2f) before weighting",
+    balance_summary$mean_wt,  balance_summary$range_wt[1],  balance_summary$range_wt[2],
+    balance_summary$mean_unw, balance_summary$range_unw[1], balance_summary$range_unw[2]
+  )
 }
 
-# --- Misc inline values ---
+# --- Misc ---
 
 r_version <- paste0(R.version$major, ".", R.version$minor)
 repo_url  <- "https://github.com/lamhine/KHANDLE-weighting-multiracial"
 fig_dir   <- here("03_results", "figures")
 
-show_fig <- function(path) {
-  if (file.exists(path)) {
-    knitr::include_graphics(path)
-  } else {
-    cat("*[Figure file not found — run `02_analysis/06_results_summary.R` to generate.]*\n\n",
-        "*Expected at:* `", path, "`", sep = "")
-  }
-}
+n_mr_khandle <- sum(sample_slice$brfss_h == 0 &
+                    sample_slice$race_summary_f == "Multiracial", na.rm = TRUE)
 
-# --- Main-text word count helper ---
+show_fig <- function(path) {
+  if (file.exists(path)) knitr::include_graphics(path)
+  else cat("*[Figure file not found at `", path, "`]*", sep = "")
+}
 
 main_word_count <- function(path = here("04_manuscript", "manuscript.qmd")) {
   lines <- readLines(path)
@@ -192,7 +161,6 @@ main_word_count <- function(path = here("04_manuscript", "manuscript.qmd")) {
   end <- end_candidates[end_candidates > start][1]
   if (is.na(start) || is.na(end)) return(NA)
   lines <- lines[(start + 1):(end - 1)]
-
   lines <- lines[!grepl("^#", lines)]
   in_raw <- FALSE
   keep <- rep(TRUE, length(lines))
@@ -202,43 +170,45 @@ main_word_count <- function(path = here("04_manuscript", "manuscript.qmd")) {
     else if (in_raw) keep[i] <- FALSE
   }
   text <- paste(lines[keep], collapse = " ")
-
   text <- gsub("\\[@[^\\]]+\\]", "", text)
   text <- gsub("`r [^`]+`", "X", text)
   text <- gsub("\\*\\*|\\*|__|_|`", "", text)
   text <- gsub("\\^[^\\s\\^]+\\^", "", text)
   text <- gsub("[\\\\(){}\\[\\]]", " ", text)
-
   words <- strsplit(trimws(text), "\\s+")[[1]]
   length(words[nzchar(words)])
 }
 ```
 
 ::: {custom-style="Author"}
-**Title:** Population-based estimates of cognitive impairment among Multiracial older adults in California
+**Title:** Population-based estimates of cognitive impairment prevalence for Multiracial older adults in California
 
- 
 
-**Authors:** Tracy Lam-Hine, DrPH, MBA^1^; David H. Rehkopf, ScD, MPH^1^; Paola Gilsanz, ScD^2^; Maria M. Corrada, ScD^3^; Rachel A. Whitmer, PhD^2,4^
 
-^1^ Stanford University School of Medicine, Department of Epidemiology and Population Health\
-^2^ Kaiser Permanente Northern California, Division of Research\
-^3^ University of California, Irvine, Department of Epidemiology and Biostatistics\
-^4^ University of California, Davis, Department of Public Health Sciences
+**Authors:** Tracy Lam-Hine, DrPH, MBA^1^; Eleanor Hayes-Larson, PhD, MPH^2^; David H. Rehkopf, ScD, MPH^3^; Paola Gilsanz, ScD^4^; Maria M. Corrada, ScD^5^; Elizabeth Rose Mayeda, PhD, MPH^6^; M. Maria Glymour, ScD, MS^7^; Rachel A. Whitmer, PhD^4,8^
 
- 
+^1^ George Mason University, Department of Global and Community Health\
+^2^ University of California, Los Angeles, Fielding School of Public Health, Department of Epidemiology\
+^3^ Stanford University, Departments of Epidemiology and Population Health, of Medicine, and of Sociology\
+^4^ Kaiser Permanente Northern California, Division of Research\
+^5^ University of California, Irvine, Department of Epidemiology and Biostatistics\
+^6^ University of California, San Francisco, Department of Epidemiology and Biostatistics\
+^7^ Boston University School of Public Health, Department of Epidemiology\
+^8^ University of California, Davis, Department of Public Health Sciences
+
+
 
 **Corresponding author:**\
 Tracy Lam-Hine, DrPH, MBA\
-Stanford University School of Medicine, Department of Epidemiology and Population Health\
-1701 Page Mill Road, Palo Alto, CA 94304\
-lamhine\@stanford.edu
+George Mason University, Department of Global and Community Health\
+4408 Patriot Circle, Fairfax, VA 22032\
+tlamhine\@gmu.edu
 
- 
+
 
 **Article type:** Short Report
 
-**Short running title:** Cognitive impairment in Multiracial older adults
+**Short running title:** Cognitive impairment prevalence in California Multiracial older adults
 
 **Word count (main text):** `r main_word_count()`
 
@@ -246,19 +216,15 @@ lamhine\@stanford.edu
 
 **Figures:** 3
 
-**Financial support:** KHANDLE is supported by National Institute on Aging grant number R01AG052132. No funding was received for this analysis.
+**Financial support:** KHANDLE is supported by National Institute on Aging grant R01AG052132. No funding was received for this analysis.
 
 **Prior presentation:** Accepted for presentation at the Alzheimer's Association International Conference, 2026.
 :::
 
 ```{=openxml}
 <w:p>
-  <w:pPr>
-    <w:suppressLineNumbers/>
-  </w:pPr>
-  <w:r>
-    <w:br w:type="page"/>
-  </w:r>
+  <w:pPr><w:suppressLineNumbers/></w:pPr>
+  <w:r><w:br w:type="page"/></w:r>
 </w:p>
 ```
 ```{=openxml}
@@ -267,23 +233,25 @@ lamhine\@stanford.edu
     <w:pStyle w:val="Heading1"/>
     <w:suppressLineNumbers/>
   </w:pPr>
-  <w:r>
-    <w:t xml:space="preserve">Abstract</w:t>
-  </w:r>
+  <w:r><w:t xml:space="preserve">Abstract</w:t></w:r>
 </w:p>
 ```
 ::: {custom-style="Author"}
-*\[Drafted last; 150 words, structured INTRODUCTION/METHODS/RESULTS/DISCUSSION per A&D Short Report guidelines.\]*
+**INTRODUCTION:** Population-based prevalence estimates of cognitive impairment for Multiracial older adults are not available for any U.S. state. Prior generalizability analyses have reassigned Multiracial participants to single-race groups by hypodescent; alternative approaches that retain multiple-race selections as reported have not been applied.
+
+**METHODS:** We applied inverse odds of selection weighting to the Kaiser Healthy Aging and Diverse Life Experiences (KHANDLE) cohort, using the California Behavioral Risk Factor Surveillance System (CA BRFSS, 2019–2023) as the target population, to estimate age- and sex-standardized cognitive impairment prevalence for California adults aged 65 years and older in five aggregated racial or ethnic groups (Asian, Black, Hispanic or Latino, Multiracial, and White) and in reportable Multiracial subgroups defined by racial combination. Confidence intervals came from stratified bootstrap resampling (40 imputations × 1,000 replicates).
+
+**RESULTS:** Generalized prevalence was `r prev5("White")` for White, `r prev5("Hispanic")` for Hispanic or Latino, `r prev5("Asian")` for Asian, `r prev5("Multiracial")` for Multiracial, and `r prev5("Black")` for Black older adults. Within the Multiracial aggregated group, four subgroups were reportable (AIAN + Black, Asian + White, Black + White, Other Multiracial); point estimates differed across combinations with overlapping wide confidence intervals.
+
+**DISCUSSION:** These are the first population-based cognitive impairment prevalence estimates in any U.S. state for older adults selecting more than one race. Interpretation is bounded by what race selection among older adults is likely to convey: the aggregated estimate may reflect a target population weighted toward individuals whose race selection conveys ancestry more than lived Multiracial identity. Improved measurement of Multiracial identity and experience is needed for meaningful characterization of AD/ADRD risk in this population.
+
+**Keywords:** Multiracial; cognitive impairment; Alzheimer's disease and related dementias; generalizability weighting; inverse odds of selection weighting; data disaggregation
 :::
 
 ```{=openxml}
 <w:p>
-  <w:pPr>
-    <w:suppressLineNumbers/>
-  </w:pPr>
-  <w:r>
-    <w:br w:type="page"/>
-  </w:r>
+  <w:pPr><w:suppressLineNumbers/></w:pPr>
+  <w:r><w:br w:type="page"/></w:r>
 </w:p>
 ```
 ```{=openxml}
@@ -292,85 +260,95 @@ lamhine\@stanford.edu
     <w:pStyle w:val="Heading1"/>
     <w:suppressLineNumbers/>
   </w:pPr>
-  <w:r>
-    <w:t xml:space="preserve">Research in Context</w:t>
-  </w:r>
+  <w:r><w:t xml:space="preserve">Research in Context</w:t></w:r>
 </w:p>
 ```
 ::: {custom-style="Author"}
-**1. Systematic review:** We reviewed PubMed, Google Scholar, and recent reviews of cognitive aging research for studies reporting cognitive impairment prevalence among Multiracial older adults. Multiracial individuals are frequently excluded from race-stratified analyses, aggregated into a heterogeneous "Other" category, or omitted from race-specific reporting entirely. We are not aware of any prior population-based prevalence estimates of objective cognitive impairment for Multiracial older adults in any U.S. state.
+**1. Systematic review:** AD/ADRD prevalence estimation in the U.S. has primarily taken three forms: claims-based projections, nationally representative cognitive assessment cohorts, and generalizability or transportability weighting applied to clinical cohorts. These approaches have typically reported for three to four aggregated racial or ethnic groups, and have not reported prevalence for Multiracial older adults in any U.S. state or nationally. Guidance on handling data from participants who select more than one race in aging research is only beginning to emerge, leaving analytic choices with meaningful epidemiologic implications to individual research teams.
 
-**2. Interpretation:** By updating a generalizability weighting approach used with an established cognitive aging cohort, we produce the first population-based estimates of objective cognitive impairment prevalence among Multiracial older adults in California. Prevalence was directionally elevated compared to White participants. Wide confidence intervals hightlight the need for greater inclusion of Multiracial adults in Alzheimer's Disease (AD) and AD-related dementia research.
+**2. Interpretation:** Our generalized Multiracial prevalence estimate for California older adults is elevated relative to the White estimate, but the interval is wide, and the point estimate reflects a target population weighted toward combinations whose race selection in this age group often conveys ancestry more than lived Multiracial identity. Disaggregation by combination surfaces heterogeneity that aggregated reporting cannot capture; however, available data cannot distinguish how much of that heterogeneity reflects differences in lived experience versus differences in what the race selection itself conveys across combinations.
 
-**3. Future directions:** Cognitive aging research and federal surveillance should oversample Multiracial older adults, retain disaggregated Multiracial categories rather than collapsing them into "Other" or "Two or more races," and report cognitive outcomes separately for common Multiracial subgroups (e.g., AIAN-White, Asian-White, Black-White) as sample sizes allow.
+**3. Future directions:** Improved characterization of AD/ADRD risk among Multiracial older adults will require cohorts to collect measures that distinguish genealogy from lived experience alongside the race selection: parents' races, Multiracial self-identification, and how others see the person. Federal and state surveillance systems can support subsequent generalizability analyses by retaining detailed Multiracial subgroup categories in public-use microdata.
 :::
 
 ```{=openxml}
 <w:p>
-  <w:pPr>
-    <w:suppressLineNumbers/>
-  </w:pPr>
-  <w:r>
-    <w:br w:type="page"/>
-  </w:r>
+  <w:pPr><w:suppressLineNumbers/></w:pPr>
+  <w:r><w:br w:type="page"/></w:r>
 </w:p>
 ```
 # Introduction
 
-The U.S. population of Multiracial (two or more race) adults grew 276% between the 2010 and 2020 Decennial Censuses: faster than any other racial or ethnic category, and driven by both real demographic change and changes to measurement of race.[@jones2021; @pewresearchcenter2015] Among adults aged 65 and older, the Multiracial population is projected to continue growing rapidly between 2020 and 2060.[@vespa2020] Despite this demographic trajectory, Multiracial older adults remain largely absent from population-based estimates of cognitive impairment and dementia.
+Estimating the prevalence of Alzheimer's disease and related dementias (AD/ADRD) in the U.S. population has historically been challenging, and recent analyses have followed three broad approaches. Claims-based estimates, such as those using Medicare administrative data, provide broad geographic coverage but depend on diagnostic coding that varies by race, ethnicity, and clinical setting.[@matthews2019racial] A second approach leverages cognitive assessments from nationally representative cohorts such as the Health and Retirement Study, but these cohorts have historically enrolled relatively few participants from smaller racial and ethnic groups.[@manly2022prevalence] A third approach, generalizability or transportability weighting, combines covariate distributions representing a target population from demographic data with cognitive assessments from a population-based (but not necessarily representative) cohort,[@cole2010; @westreich2017; @stuart2011; @lesko2017generalizing; @rajan2021population; @dhana2023prevalence] producing estimates that would otherwise require a representative sample with the cohort's measurement depth. Studies using these approaches have typically reported prevalence for three or four aggregated racial and ethnic groups; recent extensions have added prevalence estimates for several Asian American and Native Hawaiian or Pacific Islander subgroups,[@hayeslarson2025api] while existing estimates for American Indian or Alaska Native (AIAN) adults, including incidence estimates from Kaiser Permanente Northern California's own membership,[@mayeda2016] have reported at the aggregated AIAN level and not for AIAN subgroups.
 
-However, two additional characteristics of research on Alzheimer's Disease (AD) and AD-related dementias (ADRD) contribute to this invisibility. First, large prospective cohort studies with detailed neuropsychological testing typically enroll few to no Multiracial participants, preventing to support meaningful inference.[@mayeda2016; @glymour2018] Second, national surveillance systems such as the Behavioral Risk Factor Surveillance System (BRFSS) and the National Health and Aging Trends Study capture race in the population at scale but lack the cognitive assessment needed to estimate impairment prevalence.[@brfss; @nhats] The combination leaves Multiracial older adults visible in the denominator of the U.S. older population but absent from the numerator of cognitive impairment estimates.
+Noticeably absent from these prevalence estimates by race and ethnicity are estimates for the U.S. Multiracial population, which is growing rapidly. Between 2010 and 2020, the number of U.S. residents identifying with two or more races (i.e., as Multiracial) grew by 276%, to 33.8 million,[@jones2021] and the Census Bureau projects continued growth in the Multiracial older adult population through 2060.[@vespa2020] Despite this growth, population-based prevalence estimates of cognitive impairment for Multiracial older adults are not available for any U.S. state, nor nationally, and the 2024 Alzheimer's Association Facts and Figures report highlights the sparse evidence base on AD/ADRD among Multiracial people.[@alzassoc2024facts] Like other broad racial and ethnic labels, the "Multiracial" category encompasses substantial heterogeneity. Subgroups defined by racial combinations (e.g., Asian + White, Black + White) may differ in life experiences and socioeconomic status, and whether and how AD/ADRD risk varies across these subgroups remains unknown.
 
-Generalizability and transportability methods address this gap by combining the strengths of both data sources: rich phenotyping from a cohort study and representative coverage from a population survey.[@cole2010; @westreich2017; @stuart2011] Hayes-Larson and colleagues demonstrated this approach using the Kaiser Healthy Aging and Diverse Life Experiences (KHANDLE) cohort and the California BRFSS, generating population-representative estimates of cognitive impairment prevalence in California older adults.[@hayeslarson2022] That analysis categorized race in four groups (Asian, Black, Hispanic/Latino, White), reflecting the analytic conventions of the field but leaving Multiracial older adults unrepresented in the resulting estimates.
+The Multiracial population is also relevant for AD/ADRD research on substantive grounds. Prior work finds that Multiracial adults have among the highest prevalence of any U.S. racial and ethnic group of subjective cognitive decline,[@lam-hine2025scd] and are consistently reported to have elevated cardiometabolic and disability risk factors for AD/ADRD, often with substantial variation by combination.[@omura2022modifiable; @ng2014beyond; @lam-hine2025chronic] Minority stress theory posits that stigma directed at marginalized identities accumulates as chronic stress with consequences for cognitive health.[@forrester2018framework] Multiracial people may face discrimination directed at each of the minoritized racial identities they report. They may also face challenges to the legitimacy of a Multiracial identity itself, and to the lived experiences associated with it.[@lam-hine2024; @gale2025multiracial; @grilo2023multiracial]
 
-We extend the Hayes-Larson framework in three ways. First, we add a distinct Multiracial race/ethnicity category, defined as endorsement of two or more non-Hispanic race domains in KHANDLE and a matching harmonized category in BRFSS. Second, we use updated BRFSS data (2019–2023) to reflect the most recent population composition. Third, we report age- and sex-standardized prevalence ratios and differences relative to White older adults to support equity-oriented interpretation. Our objective is to produce the first population-based estimates of cognitive impairment prevalence among Multiracial older adults in California, while quantifying the uncertainty that remains when small subgroups are weighted to large populations.
+Three interrelated factors contribute to the gap in knowledge on AD/ADRD among Multiracial older adults. First, federal race data collection has permitted selection of more than one race only since 2000,[@jones2021] and the Multiracial older adult population has been small until recently, so few potential participants have been available for cognitive aging cohorts to enroll. Second, AD/ADRD cohorts more generally have historically lacked racial and ethnic diversity, though this is beginning to change.[@mayeda2016] Third, aging researchers have little established guidance on how to analyze data from participants who select more than one race.[@kelley2023; @nasem2024rethinking; @lam-hine2024] In practice, researchers must weigh the tradeoffs of each approach and make these decisions on their own.
+
+A prior analysis of the Kaiser Healthy Aging and Diverse Life Experiences (KHANDLE) cohort[@hayeslarson2022] used generalizability methods to estimate cognitive impairment prevalence for four racial and ethnic groups in California. In that analysis, Multiracial participants were categorized according to *hypodescent* (reassigned to their most socially marginalized self-identified racial category), a convention with roots in U.S. census and legal practice.[@snipp2003racial] This approach is consistent with a hypothesis that Multiracial older adults experience racial discrimination similar to their most-marginalized identity and would therefore show similar AD/ADRD disparities. Alternative approaches also have tradeoffs: a recent qualitative study of Multiracial adults found that recategorization of their race data in a hypothetical AD/ADRD study elicited strong negative reactions,[@moeller2026perspectives] an issue of data equity.[@ponce2023making]
+
+Building on this prior approach but aiming to preserve participants' race selections as reported, we estimated cognitive impairment prevalence in California adults aged 65 years and older for five aggregated racial or ethnic groups (Asian, Black, Hispanic or Latino, Multiracial, and White). We then estimated prevalence within Multiracial subgroups defined by racial combination (e.g., Black + White, Asian + White) where sample size allowed.
 
 # Methods
 
-KHANDLE is a community-based cohort of older adults recruited from Kaiser Permanente Northern California membership rolls, designed to support race- and ethnicity-stratified analyses of cognitive aging.[@whitmer2022] We used KHANDLE Wave 1 data from the January 2025 data release, restricting to participants aged 65 years or older at baseline; this release includes continued enrollment since the 2021 release analyzed by Hayes-Larson et al.[@hayeslarson2022] We classified cognitive impairment using a validated probabilistic algorithm developed in KHANDLE that combines neuropsychological battery performance with adjudicated clinical diagnoses.[@mungas2021] The California BRFSS is the state implementation of the CDC's annual telephone-based health surveillance system, with sampling weights designed to support representative state-level inference.[@brfss] We pooled five years of California BRFSS microdata (2019–2023) and restricted the BRFSS sample to respondents aged 65 years or older. BRFSS provided the target population distribution for generalizability weighting; KHANDLE provided the cognitive impairment outcome, which is not measured in BRFSS.
+## Data sources
 
-We harmonized race and ethnicity to five mutually exclusive categories (Asian, Black, Hispanic, Multiracial, White) and applied a Hispanic override, coding any respondent identifying as Hispanic as Hispanic regardless of additional race endorsements. We coded non-Hispanic respondents endorsing two or more race domains (American Indian or Alaska Native, Asian, Black, White) as Multiracial. For KHANDLE, we drew race information from structured race/ethnicity checkboxes and normalized free-text responses against a domain lookup table, manually adjudicating ambiguous responses. For BRFSS, we used the agency-harmonized race/ethnicity variable already coded to five categories. We harmonized the following covariates across sources: age, sex, educational attainment (less than high school, high school or some college, college graduate or higher), per-capita household income above the BRFSS-weighted state median, difficulty walking, and self-rated general health.
+The Kaiser Healthy Aging and Diverse Life Experiences (KHANDLE) cohort comprises community-dwelling long-term members of Kaiser Permanente Northern California (KPNC) aged 65 years or older on January 1, 2017, residing in the San Francisco Bay and Sacramento areas, who had previously participated in Kaiser Permanente multiphasic health checkup exams between 1964 and 1985 and spoke English or Spanish. Cycle 1 enrolled 1,712 participants using stratified random sampling by race or ethnicity and education, with the goal of recruiting approximately equal proportions of Asian, Black, Latino, and White participants (Wave 1: March 2017–December 2018); Cycle 2 enrolled an additional cohort under the same criteria from September 2022 (Wave 1 completed October 2024). We used the January 2025 KHANDLE Wave 1 data release, which includes both cycles, restricted to participants aged 65 years or older at baseline. The California Behavioral Risk Factor Surveillance System (CA BRFSS) is California's implementation of the CDC-supported annual landline and cellular telephone surveillance system, with sampling weights supporting representative state-level inference.[@tomassilli2020brfss] We pooled five years of CA BRFSS microdata (2019–2023) to align with the KHANDLE Wave 1 window, restricted to respondents aged 65 years or older. CA BRFSS provided the target population distribution for generalizability weighting; KHANDLE provided the cognitive impairment outcome.
 
-We performed multiple imputation by chained equations[@vanbuuren2011] with 20 imputations and 10 iterations per chain, conducted separately within each data source before harmonization. We specified imputation methods per variable: predictive mean matching for continuous variables, logistic regression for binary variables, proportional odds for ordinal variables, and polytomous regression for unordered categorical variables. We used race and county as predictors but did not impute them, and retained BRFSS sampling weights throughout. Within each imputed dataset, we estimated inverse odds of sample selection weights (IOSW) by fitting a logistic regression for the probability of KHANDLE versus BRFSS membership, weighted by BRFSS sampling weights and including race/ethnicity, age, sex, education, the income indicator, difficulty walking, and self-rated health as predictors.[@cole2010; @westreich2017] We stabilized weights by the KHANDLE share of the pooled sample and assigned a weight of 1 to BRFSS respondents. We trimmed weights at the 1st and 99th percentiles of the KHANDLE distribution to limit variance inflation, a step necessitated by KHANDLE's substantial over-representation of college-educated adults relative to the California older population.
+## Cognitive impairment outcome
 
-Within each imputation, we estimated weighted marginal prevalence of cognitive impairment overall and stratified by race/ethnicity. We additionally estimated age- and sex-standardized prevalence ratios and prevalence differences relative to White older adults, using the BRFSS age (65–74, 75–84, 85+) by sex distribution as the standard population. We computed within-imputation standard errors using a Horvitz-Thompson approximation,[@horvitz1952] combined estimates and standard errors across imputations using Rubin's rules,[@rubin1987] and computed standard errors for ratios and differences using the delta method. We assessed covariate balance using a single population-level standardized mean difference per covariate.
+KHANDLE classifies cognitive impairment using a probabilistic algorithm combining the Spanish and English Neuropsychological Assessment Scales battery with adjudicated clinical diagnoses, developed within KHANDLE for measurement equity across racially and ethnically diverse older adults.[@hernandezsaucedo2022; @mungas2021diagbias] The outcome is a continuous per-participant probability of clinically significant cognitive impairment (mild cognitive impairment through dementia), ranging from 0 (strongest evidence of unimpaired cognition) to 1 (strongest evidence of impairment). The weighted mean of this probability within a group is interpretable as the generalized prevalence of cognitive impairment in that group.
 
-To validate the pipeline, we re-ran the analysis using the 2014–2018 California BRFSS years from Hayes-Larson et al.[@hayeslarson2022] The unweighted KHANDLE prevalence estimate reproduced the published value exactly (24.8%) and preserved the rank ordering of race-specific weighted prevalence; small differences in weighted estimates (0.8 to 3.0 percentage points across race groups) reflect redistribution of monoracial groups after the addition of the Multiracial category. We performed all analyses in R version `r r_version`; code is available at `r repo_url`.
+## Race and ethnicity classification
+
+In primary analyses of aggregated groups, we classified participants into five mutually exclusive categories (Asian, Black, Hispanic or Latino, Multiracial, and White), grouping any respondent reporting Hispanic or Latino identity as Hispanic regardless of race selections, and classifying non-Hispanic respondents endorsing two or more race domains as Multiracial. In secondary analyses, we classified non-Hispanic Multiracial participants into subgroups defined by racial combination. Four subgroups met our 11-participant reporting threshold (AIAN + Black, Asian + White, Black + White, and Other Multiracial, the last combining three or more domain endorsements and remaining pairs); AIAN + White, with KHANDLE n = 7, was carried as its own stratum in the weight model but suppressed from reporting under our small-cell rule. We also disaggregated the Asian and Hispanic or Latino categories into all identifiable subgroups in the weight model so weight estimation would not pool across them when generating Multiracial-subgroup estimates (details in Supplementary Methods). KHANDLE combines Native Hawaiian and Pacific Islander (NHPI) responses with Asian; given the small KHANDLE NHPI sample, we included monoracial NHPI participants in the aggregated Asian estimate.
+
+## Harmonized covariates
+
+We harmonized the following covariates across sources following prior operationalization in this cohort[@hayeslarson2022]: age (continuous and categorical as 65–74, 75–84, 85+); sex (male, female); educational attainment (less than high school; high school or some college; college graduate or higher); per-capita household income above the CA BRFSS-weighted state median (yes/no); self-reported difficulty walking or climbing stairs (yes/no); and self-rated general health (good or better vs. fair/poor). We adjusted income for county-level cost of living using the Massachusetts Institute of Technology Living Wage and equivalized by household size (dividing by the square root of the number of household members).
+
+## Multiple imputation
+
+We imputed missing covariate values using multiple imputation by chained equations[@vanbuuren2011] (40 imputations, 10 iterations per chain), conducted separately within each data source before harmonization. Race and county entered as predictors but were not imputed.
+
+## Weight estimation
+
+Within each imputed dataset, we estimated inverse odds of selection weights (IOSW), defined as the inverse of each KHANDLE participant's modeled probability of being selected into KHANDLE rather than CA BRFSS, scaled to re-weight the cohort toward the target population. The weight model used logistic regression on race (aggregated 5-group or disaggregated 16-stratum, by analysis), sex, age, educational attainment, income, difficulty walking, and self-rated health, with CA BRFSS sampling weights as case weights. The weight model used main effects only; a fully-interacted specification[@hayeslarson2022] was not estimable with the 16-stratum factor because small Multiracial subgroup cells produced quasi-separation, and the main-effects specification provided better covariate balance under both specifications. We stabilized weights by the marginal KHANDLE share and trimmed at the 1st and 99th percentiles. We assessed covariate balance using population-level standardized mean differences before and after weighting.
+
+## Prevalence estimation and inference
+
+For each imputed dataset, within each race or subgroup, we computed the IOSW-weighted mean of the cognitive impairment outcome, then direct-standardized to the CA BRFSS age (65–74, 75–84, 85+) by sex distribution to produce age- and sex-standardized prevalence estimates, prevalence ratios, and prevalence differences relative to White older adults (chosen as the reference group for comparability with the prior KHANDLE generalizability analysis[@hayeslarson2022]). For subgroups with sparse age-by-sex cells, we instead computed the crude generalized weighted mean. Confidence intervals come from stratified bootstrap resampling within each imputation with the weight model refit on each replicate (40 imputations × 1,000 replicates); 95% CIs are the empirical 2.5th and 97.5th percentiles of the 40,000 draws per estimand.[@hayeslarson2022]
+
+We followed the STROBE reporting guideline for cross-sectional studies (**Supplementary Table S1**).[@vonelm2007strobe] Analyses were conducted in R version `r r_version`; code and documentation are available at `r repo_url`.
 
 # Results
 
-The analytic sample comprised `r fmt_n(n_khandle)` KHANDLE participants and `r fmt_n(n_brfss)` BRFSS respondents aged 65 or older (**Table 1**). Multiracial participants represented `r fmt_n(n_mr_khandle)` (`r fmt_pctn(pct_mr_khandle)`%) of the KHANDLE analytic sample and `r fmt_n(n_mr_brfss)` (`r fmt_pctn(pct_mr_brfss)`%) of the BRFSS sample.
+The analytic sample comprised `r fmt_n(n_khandle)` KHANDLE participants and `r fmt_n(n_brfss)` CA BRFSS respondents aged 65 years or older (**Table 1**). Of the five Multiracial subgroups considered for disaggregated reporting, four met the small-cell threshold and are reported below. `r balance_sentence()` (**Figure 1**). The largest residual imbalance after weighting was in the lowest education category, reflecting the KPNC membership's substantial over-representation of college-educated adults relative to the California older adult population.[@hayeslarson2022]
 
-Generalizability weighting substantially improved overall covariate balance between KHANDLE and the California BRFSS target population (**Figure 1**). The largest unweighted imbalances were in educational attainment (KHANDLE over-represented college graduates and under-represented respondents with less than high school education), per-capita income above the state median, and exercise. After weighting, standardized mean differences for most covariates fell within ±0.1, with residual imbalance concentrated in the lowest education category—a known consequence of trimming weights in cohorts with limited socioeconomic overlap.
+## Aggregated group estimates
 
-Generalized to the California BRFSS older adult population, the marginal prevalence of cognitive impairment was `r fmt_pct(overall_wtd$est_pct, overall_wtd$lo_pct, overall_wtd$hi_pct)` overall (**Figure 2**). Generalized prevalence varied across racial and ethnic groups: `r get_race("Black")` among Black older adults, `r get_race("Multiracial")` among Multiracial older adults, `r get_race("Asian")` among Asian older adults, `r get_race("White")` among White older adults, and `r get_race("Hispanic")` among Hispanic older adults. The Multiracial estimate was the most imprecise of the race-specific estimates, reflecting the small Multiracial sample in KHANDLE prior to weighting.
+Overall generalized cognitive impairment prevalence among California adults aged 65 years or older was `r overall_prev()` (**Figure 2**, left panel). Age- and sex-standardized prevalence was lowest among White older adults (`r prev5_in("White")`); intermediate among Hispanic or Latino (`r prev5_in("Hispanic")`), Asian (`r prev5_in("Asian")`), and Multiracial older adults (`r prev5_in("Multiracial")`); and highest among Black older adults (`r prev5_in("Black")`).
 
-After age and sex standardization to the BRFSS population, prevalence ratios relative to White older adults were elevated for Black (PR `r get_pr("Black")`) and Asian (PR `r get_pr("Asian")`) older adults (**Figure 3**). Estimates for Hispanic (PR `r get_pr("Hispanic")`) and Multiracial (PR `r get_pr("Multiracial")`) older adults were directionally consistent with elevated prevalence but had wide confidence intervals spanning the null. Standardized prevalence differences followed the same pattern: Black–White (PD `r get_pd("Black")`) and Asian–White (PD `r get_pd("Asian")`) differences were clearly positive, while Hispanic–White (PD `r get_pd("Hispanic")`) and Multiracial–White (PD `r get_pd("Multiracial")`) differences were positive but imprecise.
+Standardized prevalence ratios (PR) and prevalence differences (PD, in percentage points) relative to White older adults showed a similar pattern (**Figure 3**). The smallest PR vs. White was for Hispanic or Latino older adults (`r pr5_in("Hispanic")`); PRs for Asian (`r pr5_in("Asian")`) and Multiracial (`r pr5_in("Multiracial")`) older adults were elevated with wider confidence intervals, and the largest PR was for Black older adults (`r pr5_in("Black")`). Standardized PDs mirrored the PR pattern, ranging from `r pd5("Hispanic")` for Hispanic or Latino to `r pd5("Black")` for Black older adults relative to White.
+
+## Multiracial subgroup estimates
+
+Within the Multiracial aggregated group, the four reportable subgroups yielded distinct point estimates (**Figure 2**, right panel), ranging from `r prev16("MR Black-White")` for Black + White, through `r prev16("MR Asian-White")` for Asian + White and `r prev16("MR Other")` for Other Multiracial, to `r prev16("MR Black-AIAN")` for AIAN + Black older adults. Confidence intervals for the aggregated Multiracial estimate and for each Multiracial subgroup estimate were substantially wider than for other aggregated groups, reflecting KHANDLE's small Multiracial sample at age 65 and older (n = `r n_mr_khandle`).
 
 # Discussion
 
-This analysis produces, to our knowledge, the first population-based estimates of cognitive impairment prevalence among Multiracial older adults in any U.S. state. Generalizing the KHANDLE cohort to the California older adult population using inverse odds of selection weighting yielded a generalized prevalence of cognitive impairment of `r get_race("Multiracial")` among Multiracial older adults, directionally elevated compared with White older adults (`r get_race("White")`) but with a confidence interval too wide to support strong conclusions about subgroup-specific risk. The same weighting framework reproduced expected patterns for Asian, Black, Hispanic, and White older adults, consistent with prior analyses.[@hayeslarson2022; @mayeda2016]
+To our knowledge, this is the first population-based estimate of cognitive impairment prevalence for Multiracial older adults in any U.S. state. The aggregated Multiracial estimate was elevated relative to the White estimate and was the second highest after Black older adults. Among reportable subgroups, Black + White had the lowest point estimate, while AIAN + Black and Other Multiracial had the highest; all four subgroup confidence intervals overlapped substantially. Two features of this subgroup pattern limit its interpretability. First, the highest point estimate was in Other Multiracial, a residual category that pools heterogeneous combinations and is less informative than an estimate for a specific combination would be. Second, the AIAN + White subgroup, a plurality of the CA Multiracial target population, was suppressed under our small-cell reporting rule. Together these patterns underscore the need for greater within-group recruitment in future cognitive aging cohorts. Reporting the subgroup estimates with their uncertainty, rather than withholding them because of imprecision, is nonetheless consistent with recent calls in aging research to center the magnitude of subgroup differences rather than restrict reporting to statistically significant comparisons.[@kelley2023] Our aggregated estimates for Black, Asian, and Hispanic or Latino older adults were consistent in direction and approximate magnitude with prior aggregated-category analyses in this and comparable cohorts.[@hayeslarson2022; @mayeda2016]
 
-This absence can be attributed at least in part to the lack of prior guidance on how to account for the Multiracial population, leading to erasure of this group's experience from .[@kelley2023; @lam-hine2024]
+This analysis has notable strengths: it produces the first population-based cognitive impairment prevalence estimate for Multiracial older adults in any U.S. state, reports estimates disaggregated by racial combination rather than reassigning Multiracial participants to a single race, and uses a cognitive impairment classification calibrated for measurement equity across diverse older adults.[@mungas2021diagbias] However, our analysis has limitations in interpretation. Among older adults who report more than one race or ethnicity in California, a plurality (42% of the CA BRFSS-weighted population aged 65 and older) selected AIAN and White; nationally, this group is also among the least likely to consider themselves Multiracial and most likely to say others see them as White.[@pew2015multiracial] Because AIAN + White older adults are a large share of the CA Multiracial target population, the aggregated Multiracial estimate is weighted toward individuals whose race selection likely conveys knowledge of distant ancestry more than lived Multiracial identity.[@morning2018generational; @xu2021gender] This caveat extends to our one AIAN-inclusive subgroup estimate (AIAN + Black), for which race selection also captures neither tribal citizenship nor connection to AIAN communities;[@gartner2021american; @liebler2013without] AIAN subpopulations whose cognitive health differs from that of urban California AIAN adults are therefore underrepresented. Differentiating participants reporting ancestry from those reporting lived Multiracial identity would require measures that neither KHANDLE nor CA BRFSS currently collects (parents' races, Multiracial identity, and how others see the person).[@woo2011reconceptualizing; @lam-hine2024] This limitation does not negate the elevated risk-factor burdens and chronic minority stress that motivate Multiracial-focused research,[@town2024racial; @lam-hine2025chronic; @forrester2018framework; @gale2025multiracial] but it does mean that the Multiracial estimate we report should be read as a composite of distinct populations rather than a single underlying rate. Additional minor limitations related to cross-source race measurement are described in Supplementary Materials.
 
-Documenting the scale and distribution of a health problem in the population is a foundational step in any health disparities research agenda — a prerequisite for the mechanistic explanation and intervention work that should follow.[@braveman2006; @kilbourne2006] These estimates therefore contribute more than descriptive value: they identify Multiracial older adults as a target population in whom subsequent investigations of mechanism — discrimination experiences, racial identity stress, social connectedness, and differential access to specialty cognitive care — and intervention — culturally responsive screening, caregiver support, and Alzheimer's disease and related dementias (ADRD) outreach — can be designed. A generalized prevalence near `r sprintf("%.0f", byrace_wtd %>% filter(race == "Multiracial") %>% pull(est_pct))`%, directionally consistent with the elevation observed for Black older adults — for whom such targeted screening and outreach programs already exist — supports explicitly naming Multiracial older adults as a target population in those programs rather than absorbing them into residual race categories.
-
-The substantive result—a point estimate of elevated cognitive impairment prevalence among Multiracial older adults, bracketed by wide confidence intervals—is itself a quantitative artifact of persistent underrepresentation. Wide intervals here do not signal that Multiracial older adults are a homogeneously low-burden group; they signal that the underlying cohort contributes too few Multiracial participants to support precise inference. This is precisely the tension Kelley and Thorpe describe in their critique of quantitative aging research's reliance on statistical significance: they argue that researchers should "report—and be fully transparent about—the magnitude of differences between groups" rather than treating wide intervals or non-significant p-values as grounds for omitting estimates from reporting.[@kelley2023] Treating uncertainty as evidence of inclusion rather than as caution against reporting is essential to ending the field's reliance on convenience-driven race aggregation.
-
-Several limitations bound interpretation. Race classification depends on what was asked and how responses were structured: KHANDLE used structured race domains supplemented with free-text adjudication, while BRFSS relies on a single harmonized variable, so differential measurement of Multiracial identification between the two sources could shift the Multiracial denominator in either direction. The Multiracial category aggregates a heterogeneous set of combinations (Black-White, Asian-White, AIAN-White, and others), each with distinct social, geographic, and health profiles,[@liebler2017; @subica2017] concealing subgroup variation that may be substantively important. KHANDLE is drawn from Kaiser Permanente Northern California members, so generalized estimates apply to the California older adult population and should not be extrapolated to states with different racial/ethnic composition, insurance coverage, or health system context. Standard transportability assumptions—conditional exchangeability of the outcome model across source and target given measured covariates, and positivity—are not directly testable and remain a source of residual bias. The cognitive impairment algorithm was developed and validated in KHANDLE itself,[@mungas2021] and its portability to populations outside the KHANDLE sampling frame is an active area of research.
-
-These limitations point to a sequenced research agenda for closing the gap. First, with existing data, researchers should report disaggregated estimates for the most common Multiracial combinations (Black-White, Asian-White, AIAN-White) wherever sample sizes permit, rather than presenting a single aggregated Multiracial category. Second, federal surveillance systems should retain disaggregated Multiracial categories in public-use microdata rather than collapsing them into "Other" or "Two or more races" reporting bins, so that target-population denominators remain available for generalizability work in future years. Third, cognitive aging cohorts in active recruitment or wave-replenishment phases should oversample Multiracial older adults rather than relying on incidental enrollment. Fourth, cohorts adding measurement modules should include the kinds of upstream variables Kelley and Thorpe identify as essential for mechanistic explanation — racial identity, experiences of racial discrimination, and detailed life-history data — to enable future studies of *why* elevated cognitive impairment risk is observed in Multiracial older adults.[@kelley2023] Finally, the methodological framework demonstrated here can be applied to other cohort–surveillance pairings (e.g., Health and Retirement Study to NHIS, ROS/MAP to NHATS) to produce population-representative estimates for Multiracial older adults beyond California.
-
-Generalizability weighting enables population-representative inference from cognitive aging cohorts while preserving subgroup detail for understudied populations. Applying this approach to KHANDLE and the California BRFSS produced the first population-based estimates of cognitive impairment prevalence among Multiracial older adults in California, with a directionally elevated point estimate and wide confidence intervals that themselves document persistent underrepresentation. Closing this gap will require deliberate oversampling of Multiracial older adults in cognitive aging research, retention of disaggregated Multiracial categories in federal surveillance, and analytic conventions that report Multiracial estimates separately rather than absorbing them into residual race categories.
+Greater within-group recruitment in cognitive aging cohorts would increase precision for Multiracial subgroup estimates and would be especially valuable for currently suppressed combinations such as AIAN + White. Recruitment alone, however, would not improve interpretability. Meaningful characterization of AD/ADRD risk in Multiracial older adults will also require cohorts to collect measures that distinguish genealogy from lived experience alongside the race selection: parents' races, endorsement of a Multiracial identity, and validated measures of Multiracial lived experiences.[@woo2011reconceptualizing; @lam-hine2024; @yoo2016multiracial] Federal and state surveillance systems can support this measurement work by retaining detailed Multiracial subgroup categories in public-use microdata.
 
 ```{=openxml}
 <w:p>
-  <w:pPr>
-    <w:suppressLineNumbers/>
-  </w:pPr>
-  <w:r>
-    <w:br w:type="page"/>
-  </w:r>
+  <w:pPr><w:suppressLineNumbers/></w:pPr>
+  <w:r><w:br w:type="page"/></w:r>
 </w:p>
 ```
 ```{=openxml}
@@ -379,29 +357,23 @@ Generalizability weighting enables population-representative inference from cogn
     <w:pStyle w:val="Heading1"/>
     <w:suppressLineNumbers/>
   </w:pPr>
-  <w:r>
-    <w:t xml:space="preserve">Acknowledgments</w:t>
-  </w:r>
+  <w:r><w:t xml:space="preserve">Acknowledgments</w:t></w:r>
 </w:p>
 ```
 ::: {custom-style="Author"}
-**Conflict of Interest Statement:** The authors declare no conflicts of interest. \[PLACEHOLDER: confirm with all co-authors before submission.\]
+**Conflict of Interest Statement:** The authors declare no conflicts of interest.
 
 **Role of Funder:** Funders had no involvement in the study's conceptualization, design, analysis, or interpretation of results.
 
-**Access to Data:** TLH had full access to the analytic datasets derived from KHANDLE and California BRFSS used in this manuscript and takes responsibility for the integrity of the analysis and figures presented.
+**Access to Data:** TLH had full access to the analytic datasets derived from KHANDLE and CA BRFSS used in this manuscript and takes responsibility for the integrity of the analysis and figures presented.
 
-**Data Sharing Statement:** KHANDLE data are available to qualified researchers via the KHANDLE data access process. California BRFSS microdata are publicly available from the California Department of Public Health. Analysis code is publicly available at `r repo_url`.
+**Data Sharing Statement:** Access to KHANDLE data is available upon reasonable request to the multiple principal investigators, conditional upon approval from the institutional review board and establishment of data use agreements as necessary. CA BRFSS microdata are publicly available from the California Department of Public Health. Analysis code generated for this project is publicly available at `r repo_url`.
 :::
 
 ```{=openxml}
 <w:p>
-  <w:pPr>
-    <w:suppressLineNumbers/>
-  </w:pPr>
-  <w:r>
-    <w:br w:type="page"/>
-  </w:r>
+  <w:pPr><w:suppressLineNumbers/></w:pPr>
+  <w:r><w:br w:type="page"/></w:r>
 </w:p>
 ```
 ```{=openxml}
@@ -410,9 +382,7 @@ Generalizability weighting enables population-representative inference from cogn
     <w:pStyle w:val="Heading1"/>
     <w:suppressLineNumbers/>
   </w:pPr>
-  <w:r>
-    <w:t xml:space="preserve">References</w:t>
-  </w:r>
+  <w:r><w:t xml:space="preserve">References</w:t></w:r>
 </w:p>
 ```
 ::: {#refs}
@@ -420,116 +390,132 @@ Generalizability weighting enables population-representative inference from cogn
 
 ```{=openxml}
 <w:p>
-  <w:pPr>
-    <w:suppressLineNumbers/>
-  </w:pPr>
-  <w:r>
-    <w:br w:type="page"/>
-  </w:r>
+  <w:pPr><w:suppressLineNumbers/></w:pPr>
+  <w:r><w:br w:type="page"/></w:r>
 </w:p>
 ```
 ::: {custom-style="Table Caption"}
-**Table 1.** Characteristics of Kaiser Healthy Aging and Diverse Life Experiences (KHANDLE) and California Behavioral Risk Factor Surveillance System (CA-BRFSS, 2019–2023) participants aged 65 years and older. KHANDLE percentages are averaged across 20 multiply imputed samples; CA-BRFSS percentages are weighted using BRFSS sampling weights to be representative of California adults aged 65 and older.
+**Table 1.** Characteristics of KHANDLE and CA BRFSS (2019–2023) participants aged 65 years and older.
 :::
 
 ```{r tbl1}
 khandle <- dat_harm %>% filter(brfss_h == 0, imp_h >= 1)
 brfss   <- dat_harm %>% filter(brfss_h == 1, imp_h >= 1)
-
 n_k <- khandle %>% filter(imp_h == 1) %>% nrow()
 n_b <- brfss   %>% filter(imp_h == 1) %>% nrow()
 
-prop_imp <- function(d, var, level, wt = NULL) {
-  d %>%
-    group_by(imp_h) %>%
-    summarise(
-      p = if (is.null(wt)) {
-        mean(.data[[var]] == level, na.rm = TRUE)
-      } else {
-        ok <- !is.na(.data[[var]])
-        sum((.data[[var]] == level) * .data[[wt]] * ok, na.rm = TRUE) /
-          sum(.data[[wt]] * ok, na.rm = TRUE)
-      },
-      .groups = "drop"
-    ) %>%
-    summarise(p = mean(p, na.rm = TRUE)) %>%
-    pull(p)
+# Compute n and % for each cell, for BOTH data sources
+n_count_k <- function(d, var, level) {
+  d %>% filter(imp_h == 1, .data[[var]] == level) %>% nrow()
 }
+n_weighted_b <- function(d, var, level) {
+  rows <- d %>% filter(imp_h == 1, .data[[var]] == level)
+  if (nrow(rows) == 0) return(0)
+  sum(rows$brfss_sampwt_h, na.rm = TRUE)
+}
+total_weighted_b <- brfss %>% filter(imp_h == 1) %>%
+  summarise(w = sum(brfss_sampwt_h, na.rm = TRUE)) %>% pull(w)
 
-cont_stat <- function(d, var, wt = NULL) {
-  s <- d %>%
-    group_by(imp_h) %>%
+# Across-imputation average proportion (KHANDLE) using means across 40 imps
+prop_imp_khandle <- function(var, level) {
+  khandle %>% group_by(imp_h) %>%
+    summarise(p = mean(.data[[var]] == level, na.rm = TRUE), .groups = "drop") %>%
+    summarise(p = mean(p)) %>% pull(p)
+}
+prop_imp_brfss <- function(var, level) {
+  # Parens around !is.na() are critical: without them R parses
+  # `!is.na(x) * y` as `!(is.na(x) * y)` due to operator precedence,
+  # which collapses the weighted sum to a count.
+  brfss %>% group_by(imp_h) %>%
     summarise(
-      m = if (is.null(wt)) mean(.data[[var]], na.rm = TRUE)
-          else weighted.mean(.data[[var]], .data[[wt]], na.rm = TRUE),
-      s = if (is.null(wt)) sd(.data[[var]], na.rm = TRUE)
-          else {
-            mu <- weighted.mean(.data[[var]], .data[[wt]], na.rm = TRUE)
-            ok <- !is.na(.data[[var]])
-            sqrt(sum(.data[[wt]] * (.data[[var]] - mu)^2 * ok, na.rm = TRUE) /
-                 sum(.data[[wt]] * ok, na.rm = TRUE))
-          },
+      ok  = sum((!is.na(.data[[var]])) * brfss_sampwt_h, na.rm = TRUE),
+      lev = sum((.data[[var]] == level) * brfss_sampwt_h, na.rm = TRUE),
       .groups = "drop"
     ) %>%
-    summarise(m = mean(m, na.rm = TRUE), s = mean(s, na.rm = TRUE))
-  list(m = s$m, s = s$s)
+    summarise(p = mean(lev / ok, na.rm = TRUE)) %>% pull(p)
 }
 
 mk_pct <- function(label, var, level = 1) {
-  k <- prop_imp(khandle, var, level)
-  b <- prop_imp(brfss,   var, level, wt = "brfss_sampwt_h")
-  tibble(Characteristic = label,
-         KHANDLE = sprintf("%.1f", 100 * k),
-         BRFSS   = sprintf("%.1f", 100 * b))
-}
-
-mk_cont <- function(label, var) {
-  k <- cont_stat(khandle, var)
-  b <- cont_stat(brfss,   var, wt = "brfss_sampwt_h")
-  tibble(Characteristic = label,
-         KHANDLE = sprintf("%.1f (%.1f)", k$m, k$s),
-         BRFSS   = sprintf("%.1f (%.1f)", b$m, b$s))
+  k_n   <- n_count_k(khandle, var, level)
+  b_n   <- brfss %>% filter(imp_h == 1, .data[[var]] == level) %>% nrow()
+  k_pct <- prop_imp_khandle(var, level) * 100
+  b_pct <- prop_imp_brfss(var, level)   * 100
+  k_str <- if (!is.na(k_n) && k_n < MIN_CELL_N) paste0("<", MIN_CELL_N)
+           else sprintf("%s (%.1f)", format(k_n, big.mark = ","), k_pct)
+  b_str <- sprintf("%s (%.1f)", format(b_n, big.mark = ","), b_pct)
+  tibble::tibble(Characteristic = label, KHANDLE = k_str, BRFSS = b_str)
 }
 
 mk_section <- function(label) {
-  tibble(Characteristic = label, KHANDLE = "", BRFSS = "")
+  tibble::tibble(Characteristic = label, KHANDLE = "", BRFSS = "")
 }
 
+# KHANDLE-only row (CA BRFSS cell blank)
+mk_khandle_only <- function(label, k_n, k_pct) {
+  k_str <- if (!is.na(k_n) && k_n < MIN_CELL_N) paste0("<", MIN_CELL_N)
+           else sprintf("%s (%.1f)", format(k_n, big.mark = ","), k_pct)
+  tibble::tibble(Characteristic = label, KHANDLE = k_str, BRFSS = "—")
+}
+
+# Weighted-% row for KHANDLE aggregated/subgroup race
+mk_race <- function(label, race_var, level) {
+  k_sub  <- khandle %>% filter(imp_h == 1, as.character(.data[[race_var]]) == level) %>% nrow()
+  k_pct  <- 100 * k_sub / n_k
+  b_sub  <- brfss %>% filter(imp_h == 1, as.character(.data[[race_var]]) == level) %>% nrow()
+  b_wt   <- brfss %>% filter(imp_h == 1, as.character(.data[[race_var]]) == level) %>%
+    summarise(w = sum(brfss_sampwt_h, na.rm = TRUE)) %>% pull(w)
+  b_pct  <- 100 * b_wt / total_weighted_b
+  k_str  <- if (!is.na(k_sub) && k_sub < MIN_CELL_N) paste0("<", MIN_CELL_N)
+            else sprintf("%s (%.1f)", format(k_sub, big.mark = ","), k_pct)
+  b_str  <- sprintf("%s (%.1f)", format(b_sub, big.mark = ","), b_pct)
+  tibble::tibble(Characteristic = label, KHANDLE = k_str, BRFSS = b_str)
+}
+
+# KHANDLE Wave 1 crude cognitive impairment prevalence (unweighted mean of
+# the continuous probability)
+cogimp_khandle <- khandle %>% filter(imp_h == 1) %>%
+  summarise(m = mean(cogimp_prob_fin_dx, na.rm = TRUE)) %>% pull(m)
+cogimp_khandle_str <- sprintf("%.1f", 100 * cogimp_khandle)
+
 tbl1 <- bind_rows(
-  mk_section("Race/ethnicity, %"),
-  mk_pct("  Asian",       "race_summary_h", level = 1),
-  mk_pct("  Black",       "race_summary_h", level = 2),
-  mk_pct("  Hispanic",    "race_summary_h", level = 3),
-  mk_pct("  White",       "race_summary_h", level = 4),
-  mk_pct("  Multiracial", "race_summary_h", level = 5),
+  mk_section("Cognitive impairment, mean % (KHANDLE only)"),
+  tibble::tibble(Characteristic = "  Wave 1 probability (0-1), weighted mean (%)",
+                 KHANDLE = cogimp_khandle_str, BRFSS = "—"),
 
-  mk_cont("Age, mean (SD)", "age_h"),
-  mk_pct ("Male, %",        "male_h"),
+  mk_section("Aggregated racial or ethnic group, n (%)"),
+  mk_race("  Asian",             "race_summary_f", "Asian"),
+  mk_race("  Black",             "race_summary_f", "Black"),
+  mk_race("  Hispanic or Latino","race_summary_f", "Hispanic"),
+  mk_race("  Multiracial",       "race_summary_f", "Multiracial"),
+  mk_race("  White",             "race_summary_f", "White"),
 
-  mk_section("Educational attainment, %"),
-  mk_pct("  Less than high school",         "education3_h", level = "1"),
-  mk_pct("  High school diploma/GED",       "education3_h", level = "2"),
-  mk_pct("  Trade school/some college",     "education3_h", level = "3"),
-  mk_pct("  College graduate or higher",    "education3_h", level = "4"),
+  mk_section("Multiracial subgroups (non-Hispanic), n (%)"),
+  mk_race("  AIAN + Black",      "race_combined_f", "MR Black-AIAN"),
+  mk_race("  AIAN + White",      "race_combined_f", "MR AIAN-White"),
+  mk_race("  Asian + White",     "race_combined_f", "MR Asian-White"),
+  mk_race("  Black + White",     "race_combined_f", "MR Black-White"),
+  mk_race("  Other Multiracial", "race_combined_f", "MR Other"),
 
-  mk_pct("Per-capita income above BRFSS median, %", "income_gtmed_pp_h"),
-  mk_pct("Married/living with partner, %",          "marital_h"),
-  mk_pct("Military service, %",                     "military_h"),
+  mk_section("Sex, n (%)"),
+  mk_pct("  Male",                                "male_h"),
 
-  mk_section("Health-related, %"),
-  mk_pct("  Self-rated health good or better",     "goodhealth_h"),
-  mk_pct("  Difficulty walking/climbing stairs",   "adl_walking_h"),
-  mk_pct("  Blind or serious vision impairment",   "blind_h"),
-  mk_pct("  Difficulty dressing",                  "adl_dressing_h"),
-  mk_pct("  Current smoker",                       "smoke_status_h"),
-  mk_pct("  Exercised in the last month",          "exercise_h")
+  mk_section("Educational attainment, n (%)"),
+  mk_pct("  Less than high school",               "education3_h", level = "1"),
+  mk_pct("  High school diploma or GED",          "education3_h", level = "2"),
+  mk_pct("  Some college or trade school",        "education3_h", level = "3"),
+  mk_pct("  College graduate or higher",          "education3_h", level = "4"),
+
+  mk_section("Economic and functional status, n (%)"),
+  mk_pct("  Per-capita income above CA BRFSS median", "income_gtmed_pp_h"),
+  mk_pct("  Self-rated health good or better",       "goodhealth_h"),
+  mk_pct("  Difficulty walking or climbing stairs",  "adl_walking_h")
 )
 
 flextable(tbl1) %>%
   set_header_labels(
     Characteristic = "Characteristic",
     KHANDLE = paste0("KHANDLE\n(N = ", format(n_k, big.mark = ","), ")"),
-    BRFSS   = paste0("CA-BRFSS\n(N = ", format(n_b, big.mark = ","), ")")
+    BRFSS   = paste0("CA BRFSS\n(N = ", format(n_b, big.mark = ","), ")")
   ) %>%
   align(j = c("KHANDLE", "BRFSS"), align = "right", part = "all") %>%
   align(j = "Characteristic", align = "left", part = "all") %>%
@@ -539,62 +525,62 @@ flextable(tbl1) %>%
   autofit()
 ```
 
+::: {custom-style="Image Caption"}
+*Notes:* KHANDLE n and percentages for non-race rows are averaged across 40 multiply imputed samples. CA BRFSS n is the unweighted respondent count and the percentage is weighted using CA BRFSS sampling weights, representing California adults aged 65 years and older (weighted CA BRFSS population total: `r format(round(total_weighted_b), big.mark = ",")`). The Wave 1 cognitive impairment row reports the KHANDLE-only unweighted mean of the per-participant probability (interpretable as crude cohort prevalence); CA BRFSS does not measure cognition.
+:::
+
 ```{=openxml}
 <w:p>
-  <w:pPr>
-    <w:suppressLineNumbers/>
-  </w:pPr>
-  <w:r>
-    <w:br w:type="page"/>
-  </w:r>
+  <w:pPr><w:suppressLineNumbers/></w:pPr>
+  <w:r><w:br w:type="page"/></w:r>
 </w:p>
 ```
 ::: {custom-style="Image Caption"}
-**Figure 1.** Marginal covariate balance (standardized mean differences) between Kaiser Healthy Aging and Diverse Life Experiences (KHANDLE) and California Behavioral Risk Factor Surveillance System (CA-BRFSS), shown for unweighted KHANDLE and after applying inverse odds of selection weights to KHANDLE. Standardized mean differences are computed as (KHANDLE mean − BRFSS mean) / SD\[BRFSS\] and represent the population-level imbalance for each covariate.
+**Figure 1.** Marginal covariate balance between KHANDLE and CA BRFSS (2019–2023), shown unweighted (left) and after applying inverse odds of selection weights (right).
 :::
 
 ::: {custom-style="Compact"}
 ```{r fig1}
 #| fig-align: left
 #| results: asis
-show_fig(file.path(fig_dir, paste0("Figure1_covariate_balance_overall_", tag, ".png")))
+show_fig(file.path(fig_dir, paste0("Figure1_covariate_balance_", tag, ".png")))
 ```
+:::
+
+::: {custom-style="Image Caption"}
+*Notes:* Values are standardized mean differences computed at the population level (KHANDLE minus CA BRFSS mean, divided by CA BRFSS standard deviation).
 :::
 
 ```{=openxml}
 <w:p>
-  <w:pPr>
-    <w:suppressLineNumbers/>
-  </w:pPr>
-  <w:r>
-    <w:br w:type="page"/>
-  </w:r>
+  <w:pPr><w:suppressLineNumbers/></w:pPr>
+  <w:r><w:br w:type="page"/></w:r>
 </w:p>
 ```
 ::: {custom-style="Image Caption"}
-**Figure 2.** Estimates of cognitive impairment prevalence in unweighted Kaiser Healthy Aging and Diverse Life Experiences (KHANDLE) and generalized to the California Behavioral Risk Factor Surveillance System (CA-BRFSS) target population, overall and stratified by race and ethnicity. Vertical bars are 95% confidence intervals constructed using Rubin's rules across 20 imputations.
+**Figure 2.** Generalized prevalence of cognitive impairment among California older adults. **Left panel:** Age- and sex-standardized prevalence by aggregated racial or ethnic group (five groups, ordered ascending by estimate), standardized to the CA BRFSS (2019–2023) age-by-sex distribution. **Right panel:** Prevalence by Multiracial subgroup. Filled circles indicate age- and sex-standardized estimates (all six age-by-sex cells contained ≥ 3 KHANDLE participants); open circles indicate crude generalized weighted means (one or more sparse cells); AIAN + White is pinned at the far left and marked "suppressed" under the small-cell reporting rule (KHANDLE n = 7); the remaining four reportable subgroups are ordered ascending by estimate. Vertical bars are 95% confidence intervals from 40,000 stratified bootstrap draws (40 imputations × 1,000 replicates).
 :::
 
 ::: {custom-style="Compact"}
 ```{r fig2}
 #| fig-align: left
 #| results: asis
-show_fig(file.path(fig_dir, paste0("Figure2_prevalence_unweighted_vs_generalized_", tag, ".png")))
+show_fig(file.path(fig_dir, paste0("Figure2_prevalence_", tag, ".png")))
 ```
+:::
+
+::: {custom-style="Image Caption"}
+*Notes:* Vertical bars are 95% confidence intervals from 40,000 stratified bootstrap draws (40 imputations × 1,000 replicates per imputation).
 :::
 
 ```{=openxml}
 <w:p>
-  <w:pPr>
-    <w:suppressLineNumbers/>
-  </w:pPr>
-  <w:r>
-    <w:br w:type="page"/>
-  </w:r>
+  <w:pPr><w:suppressLineNumbers/></w:pPr>
+  <w:r><w:br w:type="page"/></w:r>
 </w:p>
 ```
 ::: {custom-style="Image Caption"}
-**Figure 3.** Age- and sex-standardized prevalence ratios (PR, left panel) and prevalence differences (PD, right panel) for cognitive impairment relative to White older adults, comparing unweighted KHANDLE estimates and estimates generalized to the California BRFSS population. Standardization uses the BRFSS age (65–74, 75–84, 85+) by sex distribution as the standard population. Vertical bars are 95% confidence intervals.
+**Figure 3.** Age- and sex-standardized prevalence ratios (left panel) and prevalence differences in percentage points (right panel) for cognitive impairment relative to White older adults, by aggregated racial or ethnic group. Groups ordered ascending by prevalence ratio.
 :::
 
 ::: {custom-style="Compact"}
@@ -605,10 +591,12 @@ show_fig(file.path(fig_dir, paste0("Figure3_pr_pd_vs_white_", tag, ".png")))
 ```
 :::
 
+::: {custom-style="Image Caption"}
+*Notes:* Standard population is the CA BRFSS (2019–2023) age-by-sex distribution. Vertical bars are 95% confidence intervals from 40,000 stratified bootstrap draws.
+:::
+
 ```{=openxml}
 <w:p>
-  <w:pPr>
-    <w:suppressLineNumbers/>
-  </w:pPr>
+  <w:pPr><w:suppressLineNumbers/></w:pPr>
 </w:p>
 ```

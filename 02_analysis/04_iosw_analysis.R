@@ -1,312 +1,223 @@
 #------------------------------------------------------------------
 # Script: 04_iosw_analysis.R
-# Purpose: Estimate naive vs IOSW-weighted KHANDLE prevalence and disparities
+# Purpose: Subgroup-stratified IOSW prevalence, PR, PD with stratified
+#          bootstrap SEs (per Hayes-Larson et al. 2022 but adapted for
+#          16-stratum race factor + GBM weight model).
 # Repo: github.com/lamhine/KHANDLE-weighting-multiracial
-# Last updated: 2026-04-08
-# Notes:
-#   - t10 + t16 compatible (auto-detect from BRFSS years in harmonized file)
-#   - Uses RDS inputs from 03_develop_weights.R
-#   - Uses sw_final created per imputation (no refitting weights here)
-#   - Produces:
-#       (1) Naive KHANDLE prevalence (overall, by race)
-#       (2) Naive KHANDLE standardized to KHANDLE age/sex
-#       (3) IOSW-weighted KHANDLE prevalence (overall, by race)
-#       (4) IOSW-weighted KHANDLE standardized to BRFSS age/sex
-#       (5) PR and PD vs White (standardized versions)
-#   - Inference:
-#       * Rubin's rules for (overall/by-race) naive + weighted means (approx SEs)
-#       * Standardized estimates: point estimates MI-averaged; SE not computed here
-#   - Helpers from R/utils.R, R/race_constants.R, R/analysis_helpers.R via config
+#
+# Point estimates computed:
+#   (1) Unweighted KHANDLE prevalence (overall + 15 reportable strata)
+#   (2) Weighted (generalized) prevalence (overall + 15 strata)
+#   (3) Age/sex-standardized to KHANDLE (unweighted) and BRFSS (weighted)
+#   (4) PR and PD vs White (standardized to BRFSS)
+#
+# Inference:
+#   - Within each of m=40 imputations, run B=1000 stratified bootstrap
+#     replicates (strata = brfss_h). In each replicate the entire GBM
+#     weight model is refit on the resample. All estimands recomputed.
+#   - Point = mean of 40 x B draws per estimand. 95% CI = empirical
+#     2.5%/97.5% percentiles of the stacked draws.
+#   - Checkpoints saved per-imputation so a crash can resume.
+#   - Parallelized across cores via `parallel::mclapply`.
+#
+# Helpers (via config):
+#   R/analysis_helpers.R : fit_iosw_gbm, compute_iosw_estimands,
+#                          bootstrap_iosw, summarise_bootstrap
+#   R/race_constants.R   : RACE_COMBINED_LEVELS, RACE_COMBINED_REPORTABLE,
+#                          REF_RACE
+#   R/utils.R            : suppress_small_cells
 #------------------------------------------------------------------
 
 source("config/config.R")
+
+message("04_iosw_analysis.R using analysis_tag = ", analysis_tag)
 
 #------------------------------------------------------------------
 # Inputs
 #------------------------------------------------------------------
 
+# Race variable (must match 03_weight_development.R run that produced
+# the weights RDS). Default to 16-stratum subgroup; override via env var.
+iosw_race_var <- Sys.getenv("IOSW_RACE_VAR", unset = "race_combined_f")
+if (!(iosw_race_var %in% c("race_summary_f", "race_combined_f"))) {
+  stop("IOSW_RACE_VAR must be 'race_summary_f' or 'race_combined_f'")
+}
+race_suffix <- if (iosw_race_var == "race_summary_f") "5cat" else "16cat"
+message("IOSW race variable: ", iosw_race_var, " (suffix ", race_suffix, ")")
+
 harm_path <- file.path(processed_data_dir, "02_khandle_brfss_harmonized.rds")
-wts_path  <- file.path(processed_data_dir, "03_khandle_brfss_harmonized_weights.rds")
+wts_path  <- file.path(processed_data_dir,
+                       paste0("03_khandle_brfss_harmonized_weights_",
+                              race_suffix, ".rds"))
 
 dat_harm <- readRDS(harm_path)
 dat_wts  <- readRDS(wts_path)
 
-message("04_iosw_analysis.R using analysis_tag = ", analysis_tag)
+# Ensure both race factors are present on harmonized data.
+if (!("race_combined_f" %in% names(dat_harm))) {
+  dat_harm <- add_race_combined_factor(dat_harm)
+}
+if (!("race_summary_f" %in% names(dat_harm))) {
+  dat_harm <- add_race_factor(dat_harm)
+}
 
-dat_harm <- add_race_factor(dat_harm)
-dat_wts  <- add_race_factor(dat_wts)
-
-#------------------------------------------------------------------
-# Basic checks
-#------------------------------------------------------------------
-
-req_vars_harm <- c("brfss_h", "imp_h", "age_h", "male_h", "race_summary_h", "brfss_sampwt_h")
-req_vars_wts  <- c("brfss_h", "khandle_h", "imp_h", "age_h", "male_h", "race_summary_h", "sw_final")
-
-assert_has_vars(dat_harm, req_vars_harm, "harmonized data")
+req_vars_wts <- c("brfss_h", "khandle_h", "imp_h", "age_h", "male_h",
+                  iosw_race_var, "sw_final", "brfss_sampwt_h")
 assert_has_vars(dat_wts, req_vars_wts, "weighted stack")
 
-# Outcome variable (t10 vs t16 can differ; set here)
+analysis_setup <- detect_analysis_setup(dat_wts)
+message("Detected analysis_setup = ", analysis_setup)
+
 outcome_var <- "cogimp_prob_fin_dx"
-if (!(outcome_var %in% names(dat_wts))) stop("Missing outcome in dat_wts: ", outcome_var)
+if (!(outcome_var %in% names(dat_wts))) {
+  stop("Missing outcome in dat_wts: ", outcome_var)
+}
+
+# Covariates for the bootstrap-refit weight model (match 03_weight_development.R).
+if (analysis_setup == "t10") {
+  weight_covariates <- c(iosw_race_var,
+                         "male_h", "age_h", "education3_h",
+                         "income_gtmed_pp_h", "adl_walking_h",
+                         "english_interview_h", "goodhealth_h")
+} else {
+  weight_covariates <- c(iosw_race_var,
+                         "male_h", "age_h", "education3_h",
+                         "income_gtmed_pp_h", "adl_walking_h", "goodhealth_h")
+}
 
 #------------------------------------------------------------------
-# Age categories + standard populations
+# Point estimates from the dat_wts weights (no bootstrap)
+# These are the "primary" numbers; bootstrap CIs attach to them.
 #------------------------------------------------------------------
 
-dat_harm <- dat_harm %>% mutate(agecat_h = make_agecat(age_h))
-dat_wts  <- dat_wts  %>% mutate(agecat_h = make_agecat(age_h))
+message("Computing per-imputation point estimates...")
 
-std_pops <- compute_std_populations(dat_harm)
-brfss_std <- std_pops$brfss_std
-khandle_std <- std_pops$khandle_std
+per_imp_pts <- dat_wts %>%
+  dplyr::group_split(imp_h) %>%
+  purrr::map_df(function(d) {
+    j <- d$imp_h[1]
+    e <- compute_iosw_estimands(d, outcome_var = outcome_var,
+                                 race_var = iosw_race_var)
+    e$imp_h <- j
+    e
+  })
+
+# Across-imputation mean (Rubin's "point" step)
+point_est <- per_imp_pts %>%
+  dplyr::group_by(estimand, stratum) %>%
+  dplyr::summarise(est = mean(value, na.rm = TRUE), .groups = "drop")
+
+pt_path <- file.path(processed_data_dir,
+                     paste0("04_iosw_pointest_", analysis_tag, "_",
+                            race_suffix, ".rds"))
+saveRDS(point_est, pt_path)
+message("Saved point estimates: ", pt_path)
 
 #------------------------------------------------------------------
-# Core estimators per imputation
+# Stratified bootstrap, parallelized, with per-imputation checkpoints
 #------------------------------------------------------------------
 
-races <- levels(dat_wts$race_summary_f)
+# Bootstrap replicates per imputation. Hayes-Larson 2022 used B=1000.
+# Env var can override for development runs.
+B <- as.integer(Sys.getenv("IOSW_BOOTSTRAP_B", unset = "1000"))
+if (!is.finite(B) || B < 10) B <- 1000L
+message("Bootstrap replicates per imputation (B) = ", B)
 
-estimate_one_imp <- function(d_wts_imp) {
-  # Keep KHANDLE only for estimates
-  k <- d_wts_imp %>% filter(brfss_h == 0)
+ncores <- as.integer(Sys.getenv("IOSW_BOOTSTRAP_NCORES",
+                                unset = as.character(
+                                  max(1L, parallel::detectCores() - 1L))))
+if (!is.finite(ncores) || ncores < 1) ncores <- 1L
+message("Parallel workers (ncores) = ", ncores)
 
-  # 1) Naive KHANDLE overall + by race
-  overall_unw <- umean_se(k[[outcome_var]])
+checkpoint_dir <- file.path(processed_data_dir,
+                            paste0("04_bootstrap_", analysis_tag, "_",
+                                   race_suffix))
 
-  byrace_unw <- k %>%
-    group_by(race_summary_f) %>%
-    summarise(
-      est = umean_se(.data[[outcome_var]])["est"],
-      se  = umean_se(.data[[outcome_var]])["se"],
-      .groups = "drop"
-    )
+# Need the FULL harmonized data (with brfss_sampwt_h, outcome, etc.) per
+# imputation for the bootstrap. dat_wts has outcome + weights but weights
+# will be refit from scratch inside the bootstrap; what we need is a
+# per-imputation data frame with brfss_h, age_h, male_h, race_combined_f,
+# all GBM covariates, brfss_sampwt_h, and the outcome.
+boot_input <- dat_wts %>%
+  dplyr::select(dplyr::all_of(c(
+    "imp_h", "brfss_h", "age_h", "male_h", "brfss_sampwt_h",
+    iosw_race_var, weight_covariates, outcome_var
+  )), dplyr::any_of("khandle_h")) %>%
+  dplyr::mutate(khandle_h = 1 - brfss_h) %>%
+  dplyr::filter(!is.na(.data[[iosw_race_var]]))
 
-  # 2) Naive standardized to KHANDLE age/sex
-  cells_unw <- k %>%
-    filter(!is.na(agecat_h), !is.na(male_h)) %>%
-    group_by(race_summary_f, agecat_h, male_h) %>%
-    summarise(
-      est = umean_se(.data[[outcome_var]])["est"],
-      .groups = "drop"
-    )
+t_boot <- Sys.time()
+draws <- bootstrap_iosw(
+  dat_harm       = boot_input,
+  covariates     = weight_covariates,
+  outcome_var    = outcome_var,
+  B              = B,
+  checkpoint_dir = checkpoint_dir,
+  ncores         = ncores,
+  seed           = 20261020,
+  fit_fun        = fit_iosw_parametric,
+  weight_params  = list(trim_q = c(0.01, 0.99)),
+  race_var       = iosw_race_var
+)
+message("Bootstrap complete; total elapsed: ",
+        round(as.numeric(Sys.time() - t_boot, units = "hours"), 2), " h")
 
-  std_unw <- standardize_from_cells(cells_unw, khandle_std)
+saveRDS(draws,
+        file.path(processed_data_dir,
+                  paste0("04_iosw_bootstrap_draws_", analysis_tag, "_",
+                         race_suffix, ".rds")))
 
-  # 3) IOSW-weighted KHANDLE overall + by race
-  overall_wtd <- wmean_se(k[[outcome_var]], k$sw_final)
+#------------------------------------------------------------------
+# Summarise draws -> point + 95% CI
+#------------------------------------------------------------------
 
-  byrace_wtd <- k %>%
-    group_by(race_summary_f) %>%
-    summarise(
-      est = wmean_se(.data[[outcome_var]], sw_final)["est"],
-      se  = wmean_se(.data[[outcome_var]], sw_final)["se"],
-      .groups = "drop"
-    )
+summary_tbl <- summarise_bootstrap(draws)
 
-  # 4) IOSW-weighted standardized to BRFSS age/sex
-  cells_wtd <- k %>%
-    filter(!is.na(agecat_h), !is.na(male_h)) %>%
-    group_by(race_summary_f, agecat_h, male_h) %>%
-    summarise(
-      est = wmean_se(.data[[outcome_var]], sw_final)["est"],
-      .groups = "drop"
-    )
-
-  std_wtd <- standardize_from_cells(cells_wtd, brfss_std)
-
-  # PR/PD vs White (standardized)
-  prpd_unw <- std_unw %>%
-    rename(est_unw_std = est_std) %>%
-    left_join(
-      std_unw %>% filter(race_summary_f == REF_RACE) %>% transmute(ref_unw_std = est_std),
-      by = character()
-    ) %>%
-    mutate(
-      PR_unw_std = est_unw_std / ref_unw_std,
-      PD_unw_std = est_unw_std - ref_unw_std
-    )
-
-  prpd_wtd <- std_wtd %>%
-    rename(est_wtd_std = est_std) %>%
-    left_join(
-      std_wtd %>% filter(race_summary_f == REF_RACE) %>% transmute(ref_wtd_std = est_std),
-      by = character()
-    ) %>%
-    mutate(
-      PR_wtd_std = est_wtd_std / ref_wtd_std,
-      PD_wtd_std = est_wtd_std - ref_wtd_std
-    )
-
-  list(
-    overall_unw = overall_unw,
-    overall_wtd = overall_wtd,
-    byrace_unw  = byrace_unw,
-    byrace_wtd  = byrace_wtd,
-    std_unw     = std_unw,
-    std_wtd     = std_wtd,
-    prpd_unw    = prpd_unw,
-    prpd_wtd    = prpd_wtd
+# Report the bootstrap mean as the point estimate (matching Hayes-Larson
+# 2022's inference convention) so point and CI come from the same
+# distribution. Keep the per-imputation mean alongside as `est_impmean`
+# for comparison but publish the bootstrap mean.
+res <- summary_tbl %>%
+  dplyr::rename(est = point) %>%
+  dplyr::left_join(
+    point_est %>% dplyr::rename(est_impmean = est),
+    by = c("estimand", "stratum")
+  ) %>%
+  dplyr::mutate(
+    # Only the PR estimand is naturally unitless; prevalence estimands and
+    # PD (difference of proportions) are all scaled 100x for display.
+    pct_lo    = ifelse(estimand == "pr_std_vs_ref", lo, 100 * lo),
+    pct_hi    = ifelse(estimand == "pr_std_vs_ref", hi, 100 * hi),
+    pct_point = ifelse(estimand == "pr_std_vs_ref", est, 100 * est)
   )
-}
+
+res_path <- file.path(processed_data_dir,
+                      paste0("04_iosw_results_", analysis_tag, "_",
+                             race_suffix, ".rds"))
+saveRDS(res, res_path)
+message("Saved IOSW results (point + 95% CI): ", res_path)
 
 #------------------------------------------------------------------
-# Run per-imputation estimates
+# Masked preview to log (small cells blanked)
 #------------------------------------------------------------------
 
-imps <- sort(unique(dat_wts$imp_h))
-imps <- imps[!is.na(imps)]
-if (length(imps) == 0) stop("No imp_h found in dat_wts.")
+# KHANDLE unimputed n per combined-race stratum, for the <11 rule.
+n_by_stratum <- dat_harm %>%
+  dplyr::filter(brfss_h == 0, imp_h == 1, !is.na(.data[[iosw_race_var]])) %>%
+  dplyr::group_by(.data[[iosw_race_var]]) %>%
+  dplyr::summarise(n_khandle = dplyr::n(), .groups = "drop") %>%
+  dplyr::transmute(stratum = as.character(.data[[iosw_race_var]]), n_khandle)
 
-res_by_imp <- vector("list", length(imps))
-names(res_by_imp) <- as.character(imps)
+preview <- res %>%
+  dplyr::filter(estimand %in% c("std_brfss_by_race",
+                                "pr_std_vs_ref", "pd_std_vs_ref")) %>%
+  dplyr::left_join(n_by_stratum, by = "stratum") %>%
+  suppress_small_cells(
+    n_col = "n_khandle",
+    estimate_cols = c("est", "lo", "hi", "pct_point", "pct_lo", "pct_hi")
+  )
 
-for (j in imps) {
-  d_wts_imp <- dat_wts %>% filter(imp_h == j)
+cat("\nIOSW results (small cells masked):\n")
+print(preview, n = Inf)
 
-  if (nrow(d_wts_imp) == 0) next
-  if (!("sw_final" %in% names(d_wts_imp))) stop("Missing sw_final in dat_wts imp=", j)
-
-  res_by_imp[[as.character(j)]] <- estimate_one_imp(d_wts_imp)
-}
-
-#------------------------------------------------------------------
-# Combine across imputations
-#------------------------------------------------------------------
-
-# Overall
-overall_unw_mi <- rubin_combine(
-  est = sapply(res_by_imp, function(x) x$overall_unw[["est"]]),
-  se  = sapply(res_by_imp, function(x) x$overall_unw[["se"]])
-) %>% mutate(stat = "Overall_unweighted")
-
-overall_wtd_mi <- rubin_combine(
-  est = sapply(res_by_imp, function(x) x$overall_wtd[["est"]]),
-  se  = sapply(res_by_imp, function(x) x$overall_wtd[["se"]])
-) %>% mutate(stat = "Overall_weighted")
-
-results_overall <- bind_rows(overall_unw_mi, overall_wtd_mi)
-
-# By race (unweighted + weighted)
-combine_byrace <- function(component = c("byrace_unw", "byrace_wtd")) {
-  component <- match.arg(component)
-
-  out <- lapply(races, function(r) {
-    est <- sapply(res_by_imp, function(x) {
-      tmp <- x[[component]] %>% filter(race_summary_f == r)
-      if (nrow(tmp) == 0) return(NA_real_)
-      tmp$est[1]
-    })
-    se <- sapply(res_by_imp, function(x) {
-      tmp <- x[[component]] %>% filter(race_summary_f == r)
-      if (nrow(tmp) == 0) return(NA_real_)
-      tmp$se[1]
-    })
-    rubin_combine(est, se) %>% mutate(race = r)
-  })
-
-  bind_rows(out)
-}
-
-byrace_unw_mi <- combine_byrace("byrace_unw") %>%
-  mutate(stat = "By_race_unweighted") %>%
-  select(stat, race, est, se, m)
-
-byrace_wtd_mi <- combine_byrace("byrace_wtd") %>%
-  mutate(stat = "By_race_weighted") %>%
-  select(stat, race, est, se, m)
-
-results_byrace <- bind_rows(byrace_unw_mi, byrace_wtd_mi)
-
-# Standardized prevalence (unweighted to KHANDLE; weighted to BRFSS)
-combine_std <- function(component = c("std_unw", "std_wtd"), stat_name) {
-  component <- match.arg(component)
-
-  out <- lapply(races, function(r) {
-    est <- sapply(res_by_imp, function(x) {
-      tmp <- x[[component]] %>% filter(race_summary_f == r)
-      if (nrow(tmp) == 0) return(NA_real_)
-      tmp$est_std[1]
-    })
-    tibble(
-      m = sum(is.finite(est)),
-      est = mean(est, na.rm = TRUE),
-      se = NA_real_,
-      race = r,
-      stat = stat_name
-    )
-  })
-
-  bind_rows(out)
-}
-
-std_unw_mi <- combine_std("std_unw", stat_name = "Std_to_KHANDLE_unweighted")
-std_wtd_mi <- combine_std("std_wtd", stat_name = "Std_to_BRFSS_weighted")
-
-results_std <- bind_rows(
-  std_unw_mi %>% select(stat, race, est, m),
-  std_wtd_mi %>% select(stat, race, est, m)
-)
-
-# PR/PD vs White (standardized; MI-averaged)
-combine_prpd <- function(component = c("prpd_unw", "prpd_wtd"),
-                         pr_col, pd_col,
-                         stat_prefix) {
-  component <- match.arg(component)
-
-  out <- lapply(races, function(r) {
-    pr <- sapply(res_by_imp, function(x) {
-      tmp <- x[[component]] %>% filter(race_summary_f == r)
-      if (nrow(tmp) == 0) return(NA_real_)
-      tmp[[pr_col]][1]
-    })
-    pd <- sapply(res_by_imp, function(x) {
-      tmp <- x[[component]] %>% filter(race_summary_f == r)
-      if (nrow(tmp) == 0) return(NA_real_)
-      tmp[[pd_col]][1]
-    })
-
-    tibble(
-      race = r,
-      PR = mean(pr, na.rm = TRUE),
-      PD = mean(pd, na.rm = TRUE),
-      m_PR = sum(is.finite(pr)),
-      m_PD = sum(is.finite(pd)),
-      stat = stat_prefix
-    )
-  })
-
-  bind_rows(out)
-}
-
-prpd_unw_mi <- combine_prpd(
-  "prpd_unw",
-  pr_col = "PR_unw_std",
-  pd_col = "PD_unw_std",
-  stat_prefix = "PR_PD_unweighted_std"
-)
-
-prpd_wtd_mi <- combine_prpd(
-  "prpd_wtd",
-  pr_col = "PR_wtd_std",
-  pd_col = "PD_wtd_std",
-  stat_prefix = "PR_PD_weighted_std"
-)
-
-results_prpd <- bind_rows(prpd_unw_mi, prpd_wtd_mi) %>%
-  mutate(is_reference = (race == REF_RACE))
-
-#------------------------------------------------------------------
-# Track-specific output names (avoid overwriting between t10 and t16)
-#------------------------------------------------------------------
-
-out_tag <- analysis_tag
-
-saveRDS(results_overall, file.path(processed_data_dir, paste0("04_iosw_results_overall_", out_tag, ".rds")))
-saveRDS(results_byrace,  file.path(processed_data_dir, paste0("04_iosw_results_by_race_", out_tag, ".rds")))
-saveRDS(results_std,     file.path(processed_data_dir, paste0("04_iosw_results_standardized_", out_tag, ".rds")))
-saveRDS(results_prpd,    file.path(processed_data_dir, paste0("04_iosw_results_pr_pd_", out_tag, ".rds")))
-
-message("Saved IOSW analysis outputs to: ", processed_data_dir)
-message("Outputs tagged with: ", out_tag)
 message("04_iosw_analysis.R completed successfully.")

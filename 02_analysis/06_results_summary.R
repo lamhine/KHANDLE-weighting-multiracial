@@ -1,19 +1,28 @@
 #------------------------------------------------------------------
 # Script: 06_results_summary.R
-# Purpose: Summarize IOSW results + diagnostics + produce figures/tables
-# Repo: github.com/lamhine/KHANDLE-weighting-multiracial
-# Last updated: 2026-04-08
+# Purpose: Build publication-ready tables and figures.
+#          Primary analysis: 5-category race (Asian/Black/Hispanic/
+#          White/Multiracial), all age/sex-standardized to BRFSS.
+#          Secondary analysis: 16-stratum subgroup factor with
+#          mixed reporting -- standardized where cell occupancy is
+#          sufficient (>=5 of 6 age-sex cells with n>=3), crude
+#          weighted otherwise.
 #
-# Outputs (clear labeling):
-#   TABLE A + FIGURE 2 (main): Prevalence (Unweighted KHANDLE vs Generalized-to-BRFSS), NOT standardized
-#   FIGURE 1 (main): Overall covariate balance overlay (Unweighted vs Weighted), NOT race-stratified
-#   TABLE C + FIGURE 3 (main): PR/PD vs White (standardized), clustered series (Generalized vs Unweighted) WITH error bars
-#   TABLE B + FIGURE S1 (supplement): Age/sex standardized prevalence to BRFSS across tags
+# Reads:
+#   04_iosw_results_<tag>_5cat.rds   (primary)
+#   04_iosw_results_<tag>_16cat.rds  (supplementary)
+#   02_khandle_brfss_harmonized.rds  (cell occupancy)
+#   03_covbal_*_overall_by_imp_<suf>.rds (balance figures)
 #
-# Notes:
-#   - Helpers from R/utils.R, R/race_constants.R, R/analysis_helpers.R, R/balance_helpers.R via config
-#   - ALLOWED_RACE5, REF_RACE, make_agecat, wmean_se, umean_se, rubin_combine,
-#     standardize_from_cells_with_se all provided by shared files
+# Writes:
+#   figures/Figure1_covariate_balance_<tag>.png (primary 5-cat)
+#   figures/Figure2_prevalence_<tag>.png        (primary 5-cat)
+#   figures/Figure3_pr_pd_vs_white_<tag>.png    (primary 5-cat)
+#   tables/Table1_characteristics_<tag>.xlsx
+#   tables/TableA_prevalence_primary_<tag>.xlsx
+#   tables/TableC_pr_pd_vs_white_primary_<tag>.xlsx
+#   tables/TableD_subgroup_<tag>.xlsx           (secondary, mixed)
+#   figures/FigureS1_subgroup_prevalence_<tag>.png (supplementary)
 #------------------------------------------------------------------
 
 source("config/config.R")
@@ -23,625 +32,430 @@ suppressPackageStartupMessages({
 })
 
 if (!requireNamespace("openxlsx", quietly = TRUE)) {
-  stop("Package 'openxlsx' is required for .xlsx outputs. Install via install.packages('openxlsx').")
+  stop("Package 'openxlsx' is required.")
 }
 
 message("06_results_summary.R using analysis_tag = ", analysis_tag)
 
-#------------------------------------------------------------------
-# Helpers (script-specific)
-#------------------------------------------------------------------
-
-ci95 <- function(est, se, z = 1.96) {
-  tibble(ci_lo = est - z * se, ci_hi = est + z * se)
-}
-
-write_xlsx <- function(x, path) {
-  openxlsx::write.xlsx(x, file = path, overwrite = TRUE)
-}
-
-first_existing <- function(paths, required = TRUE, label = NULL) {
-  ok <- paths[file.exists(paths)]
-  if (length(ok) > 0) return(ok[1])
-  if (required) {
-    if (is.null(label)) label <- "file"
-    stop("Could not find required ", label, " among:\n", paste(paths, collapse = "\n"))
-  }
-  NA_character_
-}
-
-find_by_pattern <- function(dir, pattern, required = TRUE, label = NULL) {
-  hits <- list.files(dir, pattern = pattern, full.names = TRUE)
-  if (length(hits) > 0) return(hits[1])
-  if (required) {
-    if (is.null(label)) label <- "file"
-    stop("Could not find required ", label, " in ", dir, " with pattern: ", pattern)
-  }
-  NA_character_
-}
-
-discover_tags <- function(processed_parent_dir,
-                          preferred = c("t10_replication", "t16_update"),
-                          fallback_tag = NULL) {
-  dirs <- list.dirs(processed_parent_dir, full.names = FALSE, recursive = FALSE)
-  tags <- preferred[preferred %in% dirs]
-  if (length(tags) == 0 && !is.null(fallback_tag) && fallback_tag %in% dirs) tags <- fallback_tag
-  if (length(tags) == 0) stop("No analysis_tag folders found under processed_data_parent_dir.")
-  tags
-}
-
-read_iosw_outputs <- function(tag, processed_parent_dir) {
-  p <- file.path(processed_parent_dir, tag)
-
-  files <- c(
-    overall = paste0("04_iosw_results_overall_", tag, ".rds"),
-    byrace  = paste0("04_iosw_results_by_race_", tag, ".rds"),
-    std     = paste0("04_iosw_results_standardized_", tag, ".rds"),
-    prpd    = paste0("04_iosw_results_pr_pd_", tag, ".rds")
-  )
-
-  paths <- setNames(file.path(p, files), names(files))
-
-  if (!all(file.exists(paths))) {
-    missing <- names(paths)[!file.exists(paths)]
-    stop(
-      "Missing IOSW output(s) in ", p, ":\n",
-      paste0("  - ", missing, ": ", paths[missing], collapse = "\n")
-    )
-  }
-
-  list(
-    overall = readRDS(paths["overall"]),
-    byrace  = readRDS(paths["byrace"]),
-    std     = readRDS(paths["std"]),
-    prpd    = readRDS(paths["prpd"]),
-    dir     = p
-  )
-}
-
-#------------------------------------------------------------------
-# Output folders (clear separation)
-#------------------------------------------------------------------
-
-tags <- discover_tags(
-  processed_parent_dir = processed_data_parent_dir,
-  preferred = c("t10_replication", "t16_update"),
-  fallback_tag = analysis_tag
-)
-
-message("06_results_summary.R will summarize tags: ", paste(tags, collapse = ", "))
-
 results_parent_dir <- results_dir
-
 fig_dir  <- file.path(results_parent_dir, "figures")
 tab_dir  <- file.path(results_parent_dir, "tables")
 supp_dir <- file.path(results_parent_dir, "supplement")
-
 dir.create(fig_dir,  recursive = TRUE, showWarnings = FALSE)
 dir.create(tab_dir,  recursive = TRUE, showWarnings = FALSE)
 dir.create(supp_dir, recursive = TRUE, showWarnings = FALSE)
 
-tagset_label <- paste(tags, collapse = "__")
-
 #------------------------------------------------------------------
-# FIGURE 1 (main): Overall covariate balance overlay (unweighted vs weighted), rotated
+# Ordering conventions
 #
-# NOTE: Uses true overall SMD (compute_covbal_overall) rather than
-# averaging within-race SMDs, which can be misleading when KHANDLE
-# composition differs dramatically by race (e.g., education).
-# Falls back to by-race averaging if overall files don't exist.
+# Tables (alphabetical by aggregated group then subgroup):
+#   Primary 5-cat: Asian, Black, Hispanic, Multiracial, White
+#   Secondary 16-cat: within each aggregated group, subgroups alphabetical.
+#
+# Plots: ordered lowest-to-highest by the plotted statistic.
 #------------------------------------------------------------------
 
-read_covbal_overall_list <- function(tag_dir, prefix_candidates = c("03", "04")) {
-  # Prefer true overall SMD files; fall back to by-race files
-  candidates_unw_overall <- file.path(tag_dir, paste0(prefix_candidates, "_covbal_unweighted_overall_by_imp.rds"))
-  candidates_wt_overall  <- file.path(tag_dir, paste0(prefix_candidates, "_covbal_weighted_overall_by_imp.rds"))
+TABLE_ORDER_5CAT <- c("Asian", "Black", "Hispanic", "Multiracial", "White")
 
-  unw_path <- first_existing(candidates_unw_overall, required = FALSE)
-  wt_path  <- first_existing(candidates_wt_overall,  required = FALSE)
-
-  if (!is.na(unw_path) && !is.na(wt_path)) {
-    return(list(unw = readRDS(unw_path), wt = readRDS(wt_path), type = "overall"))
-  }
-
-  # Fallback: by-race files (old approach)
-  candidates_unw <- file.path(tag_dir, paste0(prefix_candidates, "_covbal_unweighted_by_imp.rds"))
-  candidates_wt  <- file.path(tag_dir, paste0(prefix_candidates, "_covbal_weighted_by_imp.rds"))
-
-  unw_path <- first_existing(candidates_unw, required = FALSE)
-  wt_path  <- first_existing(candidates_wt,  required = FALSE)
-
-  if (is.na(unw_path) || is.na(wt_path)) return(NULL)
-
-  message("NOTE: Using by-race covbal files (overall files not found). ",
-          "Re-run 03_weight_development.R to generate true overall SMDs.")
-  list(unw = readRDS(unw_path), wt = readRDS(wt_path), type = "by_race")
-}
-
-bind_covbal_list <- function(covbal_list, wtd_label) {
-  out <- lapply(names(covbal_list), function(k) {
-    df <- covbal_list[[k]]
-    if (is.null(df) || nrow(df) == 0) return(NULL)
-    df %>% mutate(imp = as.integer(k), wtd = wtd_label)
-  })
-  bind_rows(out)
-}
-
-collapse_covbal_to_overall <- function(df, type = "overall") {
-  if (!("var" %in% names(df))) stop("Covbal df missing 'var'.")
-  if (!("std.eff.sz" %in% names(df))) stop("Covbal df missing 'std.eff.sz'.")
-
-  if (type == "overall" || !("race" %in% names(df))) {
-    # True overall SMD (already computed at the population level)
-    df %>%
-      transmute(var, imp, wtd, std_eff_sz = std.eff.sz)
-  } else {
-    # Fallback: average within-race SMDs (less accurate)
-    df %>%
-      group_by(var, imp, wtd) %>%
-      summarise(std_eff_sz = mean(std.eff.sz, na.rm = TRUE), .groups = "drop")
-  }
-}
-
-for (tag in tags) {
-
-  tag_dir <- file.path(processed_data_parent_dir, tag)
-  covbal <- read_covbal_overall_list(tag_dir)
-
-  if (is.null(covbal)) {
-    message("Covariate balance stacks not found for tag ", tag, "; skipping Figure 1.")
-    next
-  }
-
-  cov_unw_df <- bind_covbal_list(covbal$unw, "Unweighted")
-  cov_wt_df  <- bind_covbal_list(covbal$wt,  "Weighted")
-
-  plotdat <- bind_rows(cov_unw_df, cov_wt_df) %>%
-    filter(!is.na(std.eff.sz)) %>%
-    collapse_covbal_to_overall(type = covbal$type) %>%
-    group_by(var, wtd) %>%
-    summarise(mean_smd = mean(std_eff_sz, na.rm = TRUE), .groups = "drop") %>%
-    mutate(
-      wtd = factor(wtd, levels = c("Unweighted", "Weighted")),
-      var_label = pretty_covar_factor(var)
-    )
-
-  fig1 <- ggplot(plotdat, aes(x = mean_smd, y = var_label, colour = wtd)) +
-    geom_vline(xintercept = 0) +
-    geom_point(size = 2.4, position = position_dodge(width = 0.35)) +
-    theme_bw() +
-    labs(
-      x = "Standardized mean difference (KHANDLE - BRFSS) / SD[BRFSS]",
-      y = NULL,
-      colour = NULL
-    ) +
-    theme(legend.position = "bottom") +
-    coord_cartesian(xlim = c(-1, 1.25))
-
-  fig1_path <- file.path(fig_dir, paste0("Figure1_covariate_balance_overall_", tag, ".png"))
-  ggsave(fig1_path, plot = fig1, width = 9, height = 6.5, dpi = 300)
-
-  message("Saved Figure 1 to:\n  ", fig1_path)
-}
+TABLE_ORDER_16CAT <- c(
+  # Asian parent, then subgroups alphabetical:
+  "A Chinese", "A Filipino", "A Japanese", "A NEC", "A South Asian",
+  # Black parent:
+  "Black",
+  # Hispanic parent, subgroups alphabetical:
+  "H Cuban", "H Mexican", "H Other", "H Puerto Rican",
+  # Multiracial parent, subgroups alphabetical:
+  "MR AIAN-White", "MR Asian-White", "MR Black-AIAN",
+  "MR Black-White", "MR Other",
+  # White parent:
+  "White"
+)
 
 #------------------------------------------------------------------
-# TABLE A + FIGURE 2 (main): Prevalence (unweighted KHANDLE vs generalized-to-BRFSS), NOT standardized
+# Load primary (5-cat) + secondary (16-cat) results
 #------------------------------------------------------------------
 
-make_prev_unw_wtd_tbl <- function(res, tag) {
+harm_path <- file.path(processed_data_dir, "02_khandle_brfss_harmonized.rds")
+dat_harm  <- readRDS(harm_path)
 
-  allowed_order <- c("Overall", "Asian", "Black", "Hispanic", "Multiracial", "White")
+res5_path  <- file.path(processed_data_dir,
+                        paste0("04_iosw_results_", analysis_tag, "_5cat.rds"))
+res16_path <- file.path(processed_data_dir,
+                        paste0("04_iosw_results_", analysis_tag, "_16cat.rds"))
 
-  overall_tbl <- res$overall %>%
-    filter(stat %in% c("Overall_unweighted", "Overall_weighted")) %>%
-    transmute(
-      analysis_tag = tag,
-      group = "Overall",
-      series = case_when(
-        stat == "Overall_unweighted" ~ "Unweighted KHANDLE",
-        stat == "Overall_weighted"   ~ "Generalized to BRFSS (weighted)",
-        TRUE ~ NA_character_
-      ),
-      est = est,
-      se  = se
-    )
+if (!file.exists(res5_path))  stop("5-cat results missing. Run 04 with IOSW_RACE_VAR=race_summary_f.")
+if (!file.exists(res16_path)) stop("16-cat results missing. Run 04 with IOSW_RACE_VAR=race_combined_f.")
 
-  byrace_tbl <- res$byrace %>%
-    filter(stat %in% c("By_race_unweighted", "By_race_weighted")) %>%
-    transmute(
-      analysis_tag = tag,
-      group = race,
-      series = case_when(
-        stat == "By_race_unweighted" ~ "Unweighted KHANDLE",
-        stat == "By_race_weighted"   ~ "Generalized to BRFSS (weighted)",
-        TRUE ~ NA_character_
-      ),
-      est = est,
-      se  = se
-    )
+res_5cat  <- readRDS(res5_path)
+res_16cat <- readRDS(res16_path)
 
-  bind_rows(overall_tbl, byrace_tbl) %>%
-    mutate(
-      group = factor(group, levels = allowed_order),
-      series = factor(series, levels = c("Unweighted KHANDLE", "Generalized to BRFSS (weighted)"))
-    ) %>%
-    bind_cols(ci95(.$est, .$se)) %>%
-    mutate(
-      est_pct   = 100 * est,
-      ci_lo_pct = 100 * ci_lo,
-      ci_hi_pct = 100 * ci_hi
-    ) %>%
-    arrange(group, series)
-}
+if (!("race_summary_f"  %in% names(dat_harm))) dat_harm <- add_race_factor(dat_harm)
+if (!("race_combined_f" %in% names(dat_harm))) dat_harm <- add_race_combined_factor(dat_harm)
 
-plot_prev_unw_wtd <- function(prev_tbl, title = NULL) {
-  ggplot(prev_tbl, aes(x = group, y = est_pct, colour = series)) +
-    geom_point(position = position_dodge(width = 0.5), size = 2.5) +
-    geom_errorbar(
-      aes(ymin = ci_lo_pct, ymax = ci_hi_pct),
-      position = position_dodge(width = 0.5),
-      width = 0
-    ) +
-    theme_bw() +
-    labs(
-      title = title,
-      x = NULL,
-      y = "Prevalence (%)",
-      colour = NULL
-    ) +
-    theme(
-      legend.position = "bottom",
-      axis.text.x = element_text(angle = 30, hjust = 1)
-    )
-}
+# KHANDLE n per stratum for each race factor
+n_by_5cat <- dat_harm %>%
+  dplyr::filter(brfss_h == 0, imp_h == 1, !is.na(race_summary_f)) %>%
+  dplyr::group_by(race_summary_f) %>%
+  dplyr::summarise(n_khandle = dplyr::n(), .groups = "drop") %>%
+  dplyr::transmute(stratum = as.character(race_summary_f), n_khandle)
 
-for (tag in tags) {
+n_by_16cat <- dat_harm %>%
+  dplyr::filter(brfss_h == 0, imp_h == 1, !is.na(race_combined_f)) %>%
+  dplyr::group_by(race_combined_f) %>%
+  dplyr::summarise(n_khandle = dplyr::n(), .groups = "drop") %>%
+  dplyr::transmute(stratum = as.character(race_combined_f), n_khandle)
 
-  res <- read_iosw_outputs(tag, processed_data_parent_dir)
-  prev_tbl_unstd <- make_prev_unw_wtd_tbl(res, tag)
-
-  tabA_path <- file.path(tab_dir, paste0("TableA_prevalence_unweighted_vs_generalized_", tag, ".xlsx"))
-  write_xlsx(
-    prev_tbl_unstd %>%
-      mutate(
-        est_pct = round(est_pct, 1),
-        ci_lo_pct = round(ci_lo_pct, 1),
-        ci_hi_pct = round(ci_hi_pct, 1)
-      ),
-    tabA_path
-  )
-
-  fig2 <- plot_prev_unw_wtd(prev_tbl_unstd)
-
-  fig2_path <- file.path(fig_dir, paste0("Figure2_prevalence_unweighted_vs_generalized_", tag, ".png"))
-  ggsave(fig2_path, plot = fig2, width = 9, height = 5.5, dpi = 300)
-
-  message("Saved Table A to:\n  ", tabA_path)
-  message("Saved Figure 2 to:\n  ", fig2_path)
-}
-
+n_overall <- dat_harm %>%
+  dplyr::filter(brfss_h == 0, imp_h == 1) %>% nrow()
 
 #------------------------------------------------------------------
-# TABLE C + FIGURE 3 (main): PR/PD vs White (standardized), clustered series WITH error bars
+# PRIMARY (5-cat): standardized prevalence table + PR/PD table
 #------------------------------------------------------------------
 
-outcome_var <- "cogimp_prob_fin_dx"
-
-# Compute per-imputation PR/PD AND their SEs
-compute_prpd_by_imp <- function(dat_wts, dat_harm, outcome_var) {
-
-  dat_wts <- dat_wts %>%
-    mutate(
-      race_summary_f = factor(race_summary_h, levels = 1:5, labels = ALLOWED_RACE5),
-      agecat_h = make_agecat(age_h)
-    )
-
-  dat_harm <- dat_harm %>%
-    mutate(agecat_h = make_agecat(age_h))
-
-  std_pops <- compute_std_populations(dat_harm)
-  brfss_std <- std_pops$brfss_std
-  khandle_std <- std_pops$khandle_std
-
-  imps <- sort(unique(dat_wts$imp_h))
-  imps <- imps[!is.na(imps)]
-
-  out <- lapply(imps, function(j) {
-
-    d <- dat_wts %>% filter(imp_h == j, brfss_h == 0)
-    if (nrow(d) == 0) return(NULL)
-
-    # UNWEIGHTED cells -> KHANDLE standard
-    cells_unw <- d %>%
-      filter(!is.na(agecat_h), !is.na(male_h)) %>%
-      group_by(race_summary_f, agecat_h, male_h) %>%
-      summarise(
-        est = umean_se(.data[[outcome_var]])["est"],
-        se  = umean_se(.data[[outcome_var]])["se"],
-        .groups = "drop"
-      )
-
-    std_unw <- standardize_from_cells_with_se(cells_unw, khandle_std)
-
-    # WEIGHTED cells -> BRFSS standard
-    cells_wt <- d %>%
-      filter(!is.na(agecat_h), !is.na(male_h)) %>%
-      group_by(race_summary_f, agecat_h, male_h) %>%
-      summarise(
-        est = wmean_se(.data[[outcome_var]], sw_final)["est"],
-        se  = wmean_se(.data[[outcome_var]], sw_final)["se"],
-        .groups = "drop"
-      )
-
-    std_wt <- standardize_from_cells_with_se(cells_wt, brfss_std)
-
-    # Reference values
-    ref_unw <- std_unw %>% filter(race_summary_f == REF_RACE)
-    ref_wt  <- std_wt  %>% filter(race_summary_f == REF_RACE)
-
-    if (nrow(ref_unw) == 0 || nrow(ref_wt) == 0) return(NULL)
-
-    # Delta method for PR/PD SEs
-    make_prpd <- function(std_df, ref_row, series_label) {
-
-      p_ref  <- ref_row$est_std[1]
-      se_ref <- ref_row$se_std[1]
-
-      std_df %>%
-        mutate(
-          imp_h  = j,
-          series = series_label,
-
-          PR = est_std / p_ref,
-          PD = est_std - p_ref,
-
-          se_PD = sqrt(se_std^2 + se_ref^2),
-          se_PR = sqrt((se_std^2) / (p_ref^2) + ((est_std^2) * (se_ref^2)) / (p_ref^4))
-        ) %>%
-        select(imp_h, race_summary_f, series, PR, PD, se_PR, se_PD)
-    }
-
-    prpd_unw <- make_prpd(std_unw, ref_unw, "Unweighted KHANDLE")
-    prpd_wt  <- make_prpd(std_wt,  ref_wt,  "Generalized to BRFSS (weighted)")
-
-    bind_rows(prpd_unw, prpd_wt)
-  })
-
-  bind_rows(out)
-}
-
-summarise_prpd <- function(prpd_long, tag) {
-
-  prpd_long %>%
-    mutate(
-      analysis_tag = tag,
-      race = as.character(race_summary_f),
-      comparison = paste0(race, " vs ", REF_RACE),
-      series = factor(series, levels = c("Unweighted KHANDLE", "Generalized to BRFSS (weighted)"))
-    ) %>%
-    filter(race != REF_RACE) %>%
-    pivot_longer(
-      cols = c(PR, PD, se_PR, se_PD),
-      names_to = "name",
-      values_to = "value"
-    ) %>%
-    mutate(
-      measure = case_when(
-        name %in% c("PR", "se_PR") ~ "PR",
-        name %in% c("PD", "se_PD") ~ "PD",
-        TRUE ~ NA_character_
-      ),
-      field = case_when(
-        name %in% c("PR", "PD") ~ "est",
-        name %in% c("se_PR", "se_PD") ~ "se",
-        TRUE ~ NA_character_
-      )
-    ) %>%
-    filter(!is.na(measure), !is.na(field)) %>%
-    select(-name) %>%
-    pivot_wider(names_from = field, values_from = value) %>%
-    group_by(analysis_tag, series, race, comparison, measure) %>%
-    summarise(
-      rubin_combine(est = est, se = se),
-      .groups = "drop"
-    ) %>%
-    bind_cols(ci95(.$est, .$se)) %>%
-    mutate(
-      est_plot = if_else(measure == "PD", 100 * est, est),
-      lo_plot  = if_else(measure == "PD", 100 * ci_lo, ci_lo),
-      hi_plot  = if_else(measure == "PD", 100 * ci_hi, ci_hi)
-    )
-}
-
-plot_prpd <- function(df, tag) {
-
-  desired <- c("Asian vs White", "Black vs White", "Hispanic vs White", "Multiracial vs White")
-
-  df <- df %>%
-    mutate(
-      comparison = factor(comparison, levels = desired),
-      series = factor(series, levels = c("Unweighted KHANDLE", "Generalized to BRFSS (weighted)")),
-      measure = factor(measure, levels = c("PR", "PD"))
-    )
-
-  ref_lines <- tibble(
-    measure = factor(c("PR", "PD"), levels = c("PR", "PD")),
-    y0 = c(1, 0)
-  )
-
-  ggplot(df, aes(x = comparison, y = est_plot, colour = series)) +
-    geom_hline(data = ref_lines, aes(yintercept = y0), inherit.aes = FALSE) +
-    geom_pointrange(
-      aes(ymin = lo_plot, ymax = hi_plot),
-      position = position_dodge(width = 0.5),
-      linewidth = 0.6
-    ) +
-    facet_wrap(~ measure, scales = "free_y", nrow = 1) +
-    theme_bw() +
-    labs(
-      x = NULL,
-      y = NULL,
-      colour = NULL
-    ) +
-    theme(legend.position = "bottom")
-}
-
-for (tag in tags) {
-
-  res <- read_iosw_outputs(tag, processed_data_parent_dir)
-
-  wts_path <- find_by_pattern(
-    dir = res$dir,
-    pattern = "khandle_brfss_harmonized_weights.*\\.rds$",
-    required = TRUE,
-    label = "harmonized weights stack"
-  )
-
-  harm_path <- find_by_pattern(
-    dir = res$dir,
-    pattern = "02_khandle_brfss_harmonized\\.rds$|khandle_brfss_harmonized\\.rds$",
-    required = TRUE,
-    label = "harmonized data"
-  )
-
-  dat_wts  <- readRDS(wts_path)
-  dat_harm <- readRDS(harm_path)
-
-  if (!(outcome_var %in% names(dat_wts))) stop("Missing outcome in weights stack for tag ", tag, ": ", outcome_var)
-
-  req_harm <- c("brfss_h", "imp_h", "age_h", "male_h", "brfss_sampwt_h")
-  if (length(setdiff(req_harm, names(dat_harm))) > 0) {
-    stop("Harmonized data missing required vars for PR/PD (", tag, "): ",
-         paste(setdiff(req_harm, names(dat_harm)), collapse = ", "))
-  }
-
-  req_wts <- c("brfss_h", "imp_h", "age_h", "male_h", "race_summary_h", "sw_final")
-  if (length(setdiff(req_wts, names(dat_wts))) > 0) {
-    stop("Weights stack missing required vars for PR/PD (", tag, "): ",
-         paste(setdiff(req_wts, names(dat_wts)), collapse = ", "))
-  }
-
-  prpd_by_imp <- compute_prpd_by_imp(dat_wts, dat_harm, outcome_var)
-
-  tabC <- summarise_prpd(prpd_by_imp, tag)
-  tabC_path <- file.path(tab_dir, paste0("TableC_pr_pd_vs_white_", tag, ".xlsx"))
-  write_xlsx(tabC, tabC_path)
-
-  fig3 <- plot_prpd(tabC, tag)
-  fig3_path <- file.path(fig_dir, paste0("Figure3_pr_pd_vs_white_", tag, ".png"))
-  ggsave(fig3_path, plot = fig3, width = 11, height = 5.5, dpi = 300)
-
-  message("Saved Table C to:\n  ", tabC_path)
-  message("Saved Figure 3 to:\n  ", fig3_path)
-}
-
-#------------------------------------------------------------------
-# TABLE B + FIGURE S1 (supplement): Age/sex standardized prevalence to BRFSS across tags
-#------------------------------------------------------------------
-
-extract_abs_std_brfss <- function(res, tag) {
-  out <- res$std %>%
-    filter(stat == "Std_to_BRFSS_weighted") %>%
-    transmute(analysis_tag = tag, group = race, est = est)
-
-  # Borrow SE from by-race weighted (approx; same as prior approach)
-  se_tbl <- res$byrace %>%
-    filter(stat == "By_race_weighted") %>%
-    select(race, se)
-
-  out %>%
-    left_join(se_tbl, by = c("group" = "race")) %>%
-    bind_cols(ci95(.$est, .$se)) %>%
-    mutate(
-      est_pct = 100 * est,
-      ci_lo_pct = 100 * ci_lo,
-      ci_hi_pct = 100 * ci_hi
-    )
-}
-
-extract_abs_overall_std_brfss <- function(res, tag) {
-
-  std_by_race <- res$std %>%
-    filter(stat == "Std_to_BRFSS_weighted") %>%
-    transmute(race, est_r = est)
-
-  wts_path <- find_by_pattern(
-    dir = res$dir,
-    pattern = "khandle_brfss_harmonized_weights.*\\.rds$",
-    required = TRUE,
-    label = "harmonized weights stack"
-  )
-
-  dat_wts <- readRDS(wts_path)
-
-  dat_wts <- dat_wts %>%
-    mutate(race_summary_f = factor(race_summary_h, levels = 1:5, labels = ALLOWED_RACE5))
-
-  kh_race_prop <- dat_wts %>%
-    filter(brfss_h == 0, imp_h == 1) %>%
-    group_by(race_summary_f) %>%
-    summarise(w = sum(sw_final, na.rm = TRUE), .groups = "drop") %>%
-    mutate(prop = w / sum(w)) %>%
-    transmute(race = as.character(race_summary_f), prop)
-
-  overall_est <- std_by_race %>%
-    left_join(kh_race_prop, by = "race") %>%
-    summarise(est = sum(est_r * prop, na.rm = TRUE)) %>%
-    pull(est)
-
-  overall_se <- res$overall %>%
-    filter(stat == "Overall_weighted") %>%
-    summarise(se = se[1]) %>%
-    pull(se)
-
-  tibble(analysis_tag = tag, group = "Overall", est = overall_est, se = overall_se) %>%
-    bind_cols(ci95(.$est, .$se)) %>%
-    mutate(
-      est_pct = 100 * est,
-      ci_lo_pct = 100 * ci_lo,
-      ci_hi_pct = 100 * ci_hi
-    )
-}
-
-prev_std_list <- lapply(tags, function(tag) {
-  res <- read_iosw_outputs(tag, processed_data_parent_dir)
-  bind_rows(
-    extract_abs_overall_std_brfss(res, tag),
-    extract_abs_std_brfss(res, tag)
-  )
-})
-
-prev_std_tbl <- bind_rows(prev_std_list) %>%
-  mutate(
-    group = factor(group, levels = c("Overall", "Asian", "Black", "Hispanic", "Multiracial", "White")),
-    analysis_tag = factor(analysis_tag, levels = tags)
+# Table A primary: standardized prevalence by 5 race groups.
+# Alphabetical: Asian, Black, Hispanic, Multiracial, White.
+tabA_primary <- res_5cat %>%
+  dplyr::filter(estimand %in% c("unweighted_overall", "weighted_overall",
+                                "unweighted_by_race", "weighted_by_race",
+                                "std_brfss_by_race")) %>%
+  dplyr::left_join(
+    dplyr::bind_rows(
+      tibble::tibble(stratum = "Overall", n_khandle = n_overall),
+      n_by_5cat
+    ),
+    by = "stratum"
   ) %>%
-  arrange(analysis_tag, group)
+  dplyr::mutate(
+    series = dplyr::case_when(
+      estimand %in% c("unweighted_overall", "unweighted_by_race") ~ "Unweighted KHANDLE",
+      estimand %in% c("weighted_overall",   "weighted_by_race")   ~ "Generalized to BRFSS (crude)",
+      estimand == "std_brfss_by_race"                             ~ "Generalized to BRFSS (age-sex standardized)",
+      TRUE ~ NA_character_
+    ),
+    stratum = factor(stratum, levels = c("Overall", TABLE_ORDER_5CAT))
+  ) %>%
+  dplyr::arrange(stratum, series) %>%
+  dplyr::select(stratum, series, est, pct_point, pct_lo, pct_hi, n_khandle) %>%
+  dplyr::mutate(across(c(pct_point, pct_lo, pct_hi), ~round(.x, 1))) %>%
+  suppress_small_cells(
+    n_col = "n_khandle",
+    estimate_cols = c("est", "pct_point", "pct_lo", "pct_hi")
+  )
+tabA_primary_path <- file.path(tab_dir,
+    paste0("TableA_prevalence_primary_", analysis_tag, ".xlsx"))
+openxlsx::write.xlsx(tabA_primary, tabA_primary_path, overwrite = TRUE)
+message("Saved primary Table A: ", tabA_primary_path)
 
-tabB_path <- file.path(supp_dir, paste0("TableB_prevalence_age_sex_standardized_to_BRFSS_", tagset_label, ".xlsx"))
-write_xlsx(prev_std_tbl, tabB_path)
+# Table C primary: standardized PR/PD vs White, alphabetical.
+tabC_primary <- res_5cat %>%
+  dplyr::filter(estimand %in% c("pr_std_vs_ref", "pd_std_vs_ref")) %>%
+  dplyr::left_join(n_by_5cat, by = "stratum") %>%
+  dplyr::mutate(
+    measure = ifelse(estimand == "pr_std_vs_ref", "PR", "PD"),
+    stratum = factor(stratum, levels = TABLE_ORDER_5CAT)
+  ) %>%
+  dplyr::arrange(stratum, measure) %>%
+  dplyr::select(stratum, measure, est, pct_point, pct_lo, pct_hi, n_khandle) %>%
+  dplyr::mutate(across(c(est, pct_point, pct_lo, pct_hi), ~round(.x, 3))) %>%
+  suppress_small_cells(
+    n_col = "n_khandle",
+    estimate_cols = c("est", "pct_point", "pct_lo", "pct_hi")
+  )
+tabC_primary_path <- file.path(tab_dir,
+    paste0("TableC_pr_pd_vs_white_primary_", analysis_tag, ".xlsx"))
+openxlsx::write.xlsx(tabC_primary, tabC_primary_path, overwrite = TRUE)
+message("Saved primary Table C: ", tabC_primary_path)
 
-figS1 <- ggplot(prev_std_tbl, aes(x = group, y = est_pct)) +
-  geom_pointrange(aes(ymin = ci_lo_pct, ymax = ci_hi_pct), linewidth = 0.5) +
-  facet_wrap(~ analysis_tag, ncol = 1) +
-  coord_flip() +
-  theme_bw() +
-  labs(
-    x = NULL,
-    y = "Prevalence (%) (age/sex standardized to BRFSS)"
+#------------------------------------------------------------------
+# FIGURE 1: Covariate balance (primary 5-cat IOSW)
+#------------------------------------------------------------------
+
+covbal_unw <- readRDS(file.path(processed_data_dir,
+    "03_covbal_unweighted_overall_by_imp_5cat.rds"))
+covbal_wt  <- readRDS(file.path(processed_data_dir,
+    "03_covbal_weighted_overall_by_imp_5cat.rds"))
+
+plotdat_bal <- dplyr::bind_rows(
+  dplyr::bind_rows(covbal_unw, .id = "imp") %>% dplyr::mutate(wtd = "Unweighted"),
+  dplyr::bind_rows(covbal_wt,  .id = "imp") %>% dplyr::mutate(wtd = "Weighted")
+) %>%
+  dplyr::filter(!is.na(std.eff.sz)) %>%
+  dplyr::group_by(var, wtd) %>%
+  dplyr::summarise(mean_smd = mean(std.eff.sz, na.rm = TRUE), .groups = "drop") %>%
+  dplyr::mutate(
+    wtd = factor(wtd, levels = c("Unweighted", "Weighted")),
+    var_label = pretty_covar_factor(var)
   )
 
-figS1_path <- file.path(supp_dir, paste0("FigureS1_prevalence_age_sex_standardized_to_BRFSS_", tagset_label, ".png"))
-ggsave(figS1_path, plot = figS1, width = 9, height = 6, dpi = 300)
+fig1 <- ggplot(plotdat_bal, aes(x = mean_smd, y = var_label)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "gray50") +
+  geom_point(size = 2.4) +
+  facet_wrap(~wtd, nrow = 1) +
+  theme_bw() +
+  labs(x = "Standardized mean difference (KHANDLE - BRFSS) / SD[BRFSS]",
+       y = NULL) +
+  theme(strip.text = element_text(face = "bold")) +
+  coord_cartesian(xlim = c(-1, 1.25))
+fig1_path <- file.path(fig_dir,
+                       paste0("Figure1_covariate_balance_", analysis_tag, ".png"))
+ggsave(fig1_path, plot = fig1, width = 9, height = 6.5, dpi = 300)
+message("Saved Figure 1: ", fig1_path)
 
-message("Saved Table B to:\n  ", tabB_path)
-message("Saved Figure S1 to:\n  ", figS1_path)
+#------------------------------------------------------------------
+# FIGURE 2: Two-panel prevalence plot. Left = 5 aggregated groups
+# (standardized). Right = Multiracial subgroups, differentiating
+# standardized vs. crude estimates and marking AIAN+White as suppressed.
+#------------------------------------------------------------------
+
+# Panel A: aggregated, standardized (as before)
+fig2a_dat <- res_5cat %>%
+  dplyr::filter(estimand == "std_brfss_by_race") %>%
+  dplyr::left_join(n_by_5cat, by = "stratum") %>%
+  dplyr::filter(n_khandle >= MIN_CELL_N) %>%
+  dplyr::arrange(pct_point) %>%
+  dplyr::mutate(label = pretty_race_label(stratum),
+                label = factor(label, levels = label),
+                mode  = "Standardized",
+                panel = "A. Aggregated racial or ethnic groups")
+
+# Panel B: Multiracial subgroups (standardized if cell-sufficient,
+# else crude), plus AIAN+White marked as suppressed.
+mr_strata <- c("MR Black-AIAN","MR AIAN-White","MR Asian-White",
+               "MR Black-White","MR Other")
+
+cells_mr <- dat_harm %>%
+  dplyr::filter(brfss_h == 0, imp_h == 1,
+                as.character(race_combined_f) %in% mr_strata,
+                !is.na(male_h), !is.na(age_h)) %>%
+  dplyr::mutate(agecat = make_agecat(age_h)) %>% dplyr::filter(!is.na(agecat)) %>%
+  dplyr::group_by(race_combined_f, agecat, male_h) %>%
+  dplyr::summarise(n = dplyr::n(), .groups = "drop") %>%
+  dplyr::group_by(race_combined_f) %>%
+  dplyr::summarise(cells = dplyr::n(), nlt3 = sum(n < 3), .groups = "drop") %>%
+  dplyr::mutate(
+    stratum = as.character(race_combined_f),
+    use_std = cells == 6 & nlt3 == 0
+  )
+n_mr_khandle <- dat_harm %>%
+  dplyr::filter(brfss_h == 0, imp_h == 1,
+                as.character(race_combined_f) %in% mr_strata) %>%
+  dplyr::count(race_combined_f) %>%
+  dplyr::transmute(stratum = as.character(race_combined_f), n_khandle = n)
+
+fig2b_sources <- function(s) {
+  n_k <- n_mr_khandle$n_khandle[n_mr_khandle$stratum == s]
+  if (length(n_k) == 0 || n_k < MIN_CELL_N) {
+    # Suppressed: emit a row with NA values flagged
+    return(tibble::tibble(
+      stratum = s, pct_point = NA_real_, pct_lo = NA_real_, pct_hi = NA_real_,
+      mode = "Suppressed (n < 11)"
+    ))
+  }
+  use_std <- cells_mr$use_std[cells_mr$stratum == s]
+  est_name <- if (length(use_std) > 0 && use_std) "std_brfss_by_race" else "weighted_by_race"
+  r <- res_16cat %>% dplyr::filter(estimand == est_name, stratum == s)
+  if (nrow(r) == 0) return(NULL)
+  tibble::tibble(
+    stratum = s, pct_point = r$pct_point[1], pct_lo = r$pct_lo[1], pct_hi = r$pct_hi[1],
+    mode = if (length(use_std) > 0 && use_std) "Standardized" else "Crude"
+  )
+}
+fig2b_dat <- purrr::map_df(mr_strata, fig2b_sources) %>%
+  dplyr::mutate(label = pretty_race_label(stratum),
+                is_suppressed = mode == "Suppressed (n < 11)") %>%
+  # Order: suppressed subgroups pinned to far left; reportable
+  # subgroups ordered ascending by prevalence point estimate.
+  dplyr::arrange(dplyr::desc(is_suppressed), pct_point) %>%
+  dplyr::mutate(label = factor(label, levels = label),
+                panel = "B. Multiracial subgroups") %>%
+  dplyr::select(-is_suppressed)
+
+fig2_dat <- dplyr::bind_rows(
+  dplyr::select(fig2a_dat, panel, label, pct_point, pct_lo, pct_hi, mode),
+  fig2b_dat %>% dplyr::select(panel, label, pct_point, pct_lo, pct_hi, mode)
+) %>%
+  dplyr::mutate(mode = factor(mode, levels = c("Standardized", "Crude", "Suppressed (n < 11)")))
+
+# Build the plot
+fig2 <- ggplot(fig2_dat, aes(x = label, y = pct_point, shape = mode)) +
+  geom_pointrange(aes(ymin = pct_lo, ymax = pct_hi),
+                  size = 0.4, linewidth = 0.7, na.rm = TRUE) +
+  # Mark suppressed rows: text annotation at y=0 where estimate would be
+  geom_text(data = dplyr::filter(fig2_dat, mode == "Suppressed (n < 11)"),
+            aes(x = label, y = 0, label = "suppressed"),
+            inherit.aes = FALSE, size = 3, vjust = -0.5) +
+  facet_wrap(~ panel, scales = "free_x", nrow = 1) +
+  scale_shape_manual(values = c("Standardized" = 16, "Crude" = 1,
+                                "Suppressed (n < 11)" = 4),
+                     name = NULL) +
+  theme_bw() +
+  labs(x = NULL, y = "Generalized prevalence of cognitive impairment (%)") +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1),
+        legend.position = "bottom",
+        strip.text = element_text(face = "bold"))
+fig2_path <- file.path(fig_dir,
+                       paste0("Figure2_prevalence_", analysis_tag, ".png"))
+ggsave(fig2_path, plot = fig2, width = 11, height = 5.5, dpi = 300)
+message("Saved Figure 2 (two-panel): ", fig2_path)
+
+#------------------------------------------------------------------
+# FIGURE 3: Primary PR + PD vs White (standardized)
+#------------------------------------------------------------------
+
+# Order strata ascending by PR for the figure (keeps PR and PD on the
+# same ordering so the two panels line up).
+pr_order <- res_5cat %>%
+  dplyr::filter(estimand == "pr_std_vs_ref", stratum != "White") %>%
+  dplyr::left_join(n_by_5cat, by = "stratum") %>%
+  dplyr::filter(n_khandle >= MIN_CELL_N) %>%
+  dplyr::arrange(est) %>%
+  dplyr::pull(stratum)
+
+fig3_dat <- res_5cat %>%
+  dplyr::filter(estimand %in% c("pr_std_vs_ref", "pd_std_vs_ref"),
+                stratum != "White") %>%
+  dplyr::left_join(n_by_5cat, by = "stratum") %>%
+  dplyr::filter(n_khandle >= MIN_CELL_N) %>%
+  dplyr::mutate(
+    measure = factor(ifelse(estimand == "pr_std_vs_ref", "PR", "PD"),
+                     levels = c("PR", "PD")),
+    stratum = factor(stratum, levels = pr_order)
+  )
+ref_lines <- tibble::tibble(
+  measure = factor(c("PR", "PD"), levels = c("PR", "PD")),
+  y0 = c(1, 0)
+)
+fig3 <- ggplot(fig3_dat, aes(x = stratum, y = pct_point)) +
+  geom_hline(data = ref_lines, aes(yintercept = y0), inherit.aes = FALSE) +
+  geom_pointrange(aes(ymin = pct_lo, ymax = pct_hi),
+                  size = 0.3, linewidth = 0.6) +
+  facet_wrap(~ measure, scales = "free_y", nrow = 1) +
+  theme_bw() +
+  labs(x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1))
+fig3_path <- file.path(fig_dir,
+                       paste0("Figure3_pr_pd_vs_white_", analysis_tag, ".png"))
+ggsave(fig3_path, plot = fig3, width = 9, height = 5, dpi = 300)
+message("Saved Figure 3: ", fig3_path)
+
+#------------------------------------------------------------------
+# SECONDARY (16-cat): subgroup table with mixed reporting
+# A stratum is "cell-sufficient" (standardized OK) if it has >= 5 of 6
+# age-sex cells filled AND every filled cell has n >= 3. Otherwise we
+# report the crude weighted prevalence (direct IOSW mean).
+#------------------------------------------------------------------
+
+d1 <- dat_harm %>%
+  dplyr::filter(brfss_h == 0, imp_h == 1, !is.na(race_combined_f), !is.na(male_h), !is.na(age_h)) %>%
+  dplyr::mutate(agecat = make_agecat(age_h)) %>%
+  dplyr::filter(!is.na(agecat))
+
+# Strict rule: standardized iff 6 of 6 age-sex cells filled AND every
+# cell has n >= 3. Otherwise report crude weighted mean.
+cell_summary <- d1 %>%
+  dplyr::group_by(race_combined_f, agecat, male_h) %>%
+  dplyr::summarise(n = dplyr::n(), .groups = "drop") %>%
+  dplyr::group_by(race_combined_f) %>%
+  dplyr::summarise(
+    cells_filled    = dplyr::n(),
+    cells_with_n_lt_3 = sum(n < 3),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    reporting_mode = dplyr::if_else(
+      cells_filled == 6 & cells_with_n_lt_3 == 0,
+      "standardized", "crude"
+    ),
+    stratum = as.character(race_combined_f)
+  ) %>%
+  dplyr::select(stratum, cells_filled, cells_with_n_lt_3, reporting_mode)
+
+# Pull the right estimate per stratum
+subgroup_prev <- res_16cat %>%
+  dplyr::filter(estimand %in% c("weighted_by_race", "std_brfss_by_race")) %>%
+  tidyr::pivot_wider(id_cols = stratum,
+                     names_from = estimand,
+                     values_from = c(pct_point, pct_lo, pct_hi, est),
+                     names_sep = "__") %>%
+  dplyr::left_join(cell_summary, by = "stratum") %>%
+  dplyr::left_join(n_by_16cat,   by = "stratum") %>%
+  dplyr::mutate(
+    primary_pt    = dplyr::if_else(reporting_mode == "standardized",
+                                   pct_point__std_brfss_by_race,
+                                   pct_point__weighted_by_race),
+    primary_lo    = dplyr::if_else(reporting_mode == "standardized",
+                                   pct_lo__std_brfss_by_race,
+                                   pct_lo__weighted_by_race),
+    primary_hi    = dplyr::if_else(reporting_mode == "standardized",
+                                   pct_hi__std_brfss_by_race,
+                                   pct_hi__weighted_by_race),
+    aggregated_group = aggregated_group(stratum),
+    display_label    = pretty_race_label(stratum),
+    stratum          = factor(stratum, levels = TABLE_ORDER_16CAT)
+  ) %>%
+  dplyr::arrange(stratum) %>%
+  dplyr::select(aggregated_group, stratum, display_label,
+                n_khandle, reporting_mode,
+                cells_filled, cells_with_n_lt_3,
+                primary_pt, primary_lo, primary_hi,
+                crude_pt = pct_point__weighted_by_race,
+                crude_lo = pct_lo__weighted_by_race,
+                crude_hi = pct_hi__weighted_by_race,
+                std_pt   = pct_point__std_brfss_by_race,
+                std_lo   = pct_lo__std_brfss_by_race,
+                std_hi   = pct_hi__std_brfss_by_race) %>%
+  dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 1)))
+
+tabD <- subgroup_prev %>%
+  dplyr::mutate(stratum = as.character(stratum)) %>%
+  suppress_small_cells(
+    n_col = "n_khandle",
+    estimate_cols = c("primary_pt","primary_lo","primary_hi",
+                      "crude_pt","crude_lo","crude_hi",
+                      "std_pt","std_lo","std_hi")
+  )
+
+tabD_path <- file.path(tab_dir,
+    paste0("TableD_subgroup_prevalence_", analysis_tag, ".xlsx"))
+openxlsx::write.xlsx(tabD, tabD_path, overwrite = TRUE)
+message("Saved supplementary Table D: ", tabD_path)
+
+# Supplementary Figure S1: disaggregated-subgroup prevalence, faceted
+# by aggregated racial or ethnic group (Asian / Hispanic / Multiracial,
+# alphabetical). Black and White are singletons at the subgroup level
+# and appear in the primary 5-category figure, so they are omitted
+# here. Within each facet, subgroups are ordered ascending by estimate.
+# Shared y-axis so magnitudes are directly comparable across facets.
+figS1_dat <- subgroup_prev %>%
+  dplyr::filter(!is.na(n_khandle), n_khandle >= MIN_CELL_N,
+                aggregated_group %in% c("Asian", "Hispanic", "Multiracial")) %>%
+  dplyr::arrange(aggregated_group, primary_pt) %>%
+  dplyr::mutate(
+    aggregated_group = factor(aggregated_group,
+                              levels = c("Asian", "Hispanic", "Multiracial")),
+    display_label = factor(display_label, levels = display_label)
+  )
+
+figS1 <- ggplot(figS1_dat,
+                aes(x = display_label, y = primary_pt, colour = reporting_mode)) +
+  geom_pointrange(aes(ymin = primary_lo, ymax = primary_hi),
+                  size = 0.35, linewidth = 0.6) +
+  facet_wrap(~ aggregated_group, scales = "free_x", nrow = 1) +
+  theme_bw() +
+  labs(x = NULL, y = "Generalized prevalence (%)",
+       colour = "Reporting mode") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1),
+        legend.position = "bottom",
+        strip.text = element_text(face = "bold"))
+figS1_path <- file.path(fig_dir,
+    paste0("FigureS1_subgroup_prevalence_", analysis_tag, ".png"))
+ggsave(figS1_path, plot = figS1, width = 11, height = 5.5, dpi = 300)
+message("Saved Figure S1: ", figS1_path)
 
 #------------------------------------------------------------------
 # Done
 #------------------------------------------------------------------
 
 message("06_results_summary.R completed successfully.")
-message("Figures saved to: ", fig_dir)
-message("Tables saved to:  ", tab_dir)
-message("Supplement saved to: ", supp_dir)
+message("Primary figures/tables (5-cat, standardized) in: ", fig_dir, " / ", tab_dir)
+message("Secondary subgroup Table D in: ", tab_dir)

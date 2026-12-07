@@ -62,27 +62,21 @@ if (!require("pacman")) {
   install.packages("pacman", repos = "http://cran.us.r-project.org")
 }
 
+# Keep this list to packages actually used by scripts under 01_data-prep/,
+# 02_analysis/, 03_results/, and 04_manuscript/. Audit before adding.
 pacman::p_load(
-  rstudioapi,
   here,
   tidyverse,
-  stringr,
   haven,
   rlang,
-  data.table,
   survey,
   srvyr,
   janitor,
-  summarytools,
-  tableone,
   mice,
   openxlsx,
-  twang,
   Hmisc,
   spatstat,
-  boot,
-  cowplot,
-  ggpubr
+  flextable
 )
 
 # ------------------------------------------------------------------

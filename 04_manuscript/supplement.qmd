@@ -1,0 +1,94 @@
+---
+format:
+  docx:
+    reference-doc: "/Users/lamhine/GitHub/templates/manuscript-reference.docx"
+    number-sections: false
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup}
+#| include: false
+library(flextable)
+library(dplyr)
+library(tibble)
+```
+
+# Supplementary Materials
+
+::: {custom-style="Table Caption"}
+**Supplementary Table S1.** STROBE statement: checklist of items that should be included in reports of cross-sectional studies, with the corresponding location in this manuscript.
+:::
+
+```{r strobe}
+strobe <- tribble(
+  ~Section, ~Item, ~Recommendation, ~Location,
+  "Title and abstract",       "1(a)", "Indicate the study's design with a commonly used term in the title or the abstract", "Title; Abstract (Methods)",
+  "",                         "1(b)", "Provide in the abstract an informative and balanced summary of what was done and what was found", "Abstract",
+  "Introduction",             "",     "",                                                                                               "",
+  "Background/rationale",     "2",    "Explain the scientific background and rationale for the investigation being reported",            "Introduction (paragraphs 1-4)",
+  "Objectives",               "3",    "State specific objectives, including any prespecified hypotheses",                                "Introduction (final paragraph)",
+  "Methods",                  "",     "",                                                                                               "",
+  "Study design",             "4",    "Present key elements of study design early in the paper",                                         "Methods, Data sources",
+  "Setting",                  "5",    "Describe the setting, locations, and relevant dates, including periods of recruitment and data collection", "Methods, Data sources",
+  "Participants",             "6",    "Give the eligibility criteria and the sources and methods of selection of participants",          "Methods, Data sources",
+  "Variables",                "7",    "Clearly define all outcomes, exposures, predictors, potential confounders, and effect modifiers", "Methods, Cognitive impairment outcome; Race and ethnicity classification; Harmonized covariates",
+  "Data sources/measurement", "8",    "For each variable of interest, give sources of data and details of methods of assessment",        "Methods, Cognitive impairment outcome; Race and ethnicity classification; Harmonized covariates",
+  "Bias",                     "9",    "Describe any efforts to address potential sources of bias",                                        "Methods, Weight estimation (generalizability weighting with CA BRFSS as target population)",
+  "Study size",               "10",   "Explain how the study size was arrived at",                                                       "Methods, Data sources (age restriction) and Prevalence estimation (small-cell suppression)",
+  "Quantitative variables",   "11",   "Explain how quantitative variables were handled in the analyses",                                 "Methods, Harmonized covariates (age categorized 65-74, 75-84, 85+)",
+  "Statistical methods",      "12",   "Describe statistical methods used, including those for confounding, subgroups, missing data, and sensitivity", "Methods, Multiple imputation; Weight estimation; Prevalence estimation and inference",
+  "Results",                  "",     "",                                                                                               "",
+  "Participants",             "13",   "Report numbers of individuals at each stage; reasons for non-participation; consider flow diagram", "Results, opening paragraph (analytic sample Ns); Table 1",
+  "Descriptive data",         "14",   "Give characteristics of study participants; report missing data",                                 "Table 1",
+  "Outcome data",             "15",   "Report numbers of outcome events or summary measures",                                            "Results (overall and group-specific generalized prevalence); Table 2; Figures 2 and 3",
+  "Main results",             "16",   "Give unadjusted and adjusted estimates with precision; report category boundaries where relevant", "Results; Figures 2-3; Table 2",
+  "Other analyses",           "17",   "Report other analyses done, e.g., subgroups, interactions, sensitivity analyses",                 "Results, Multiracial subgroup estimates; Table 2",
+  "Discussion",               "",     "",                                                                                               "",
+  "Key results",              "18",   "Summarise key results with reference to study objectives",                                        "Discussion, paragraph 1",
+  "Limitations",              "19",   "Discuss limitations of the study, taking into account sources of potential bias or imprecision", "Discussion, strengths and limitations paragraph",
+  "Interpretation",           "20",   "Give a cautious overall interpretation of results considering objectives, limitations, and other evidence", "Discussion, Multiracial interpretive caution paragraph",
+  "Generalisability",         "21",   "Discuss the generalisability (external validity) of the study results",                           "Discussion (Multiracial caution paragraph and limitations)",
+  "Other information",        "",     "",                                                                                               "",
+  "Funding",                  "22",   "Give the source of funding and the role of the funders",                                          "Title block (Financial support); Acknowledgments (Role of Funder)"
+)
+
+ft <- flextable(strobe)
+ft <- set_header_labels(ft,
+  Section        = "STROBE section",
+  Item           = "No.",
+  Recommendation = "Recommendation",
+  Location       = "Location in manuscript")
+ft <- flextable::font(ft, fontname = "Times New Roman", part = "all")
+ft <- fontsize(ft, size = 10, part = "all")
+ft <- padding(ft, padding = 2, part = "all")
+ft <- align(ft, j = "Item", align = "center", part = "all")
+ft <- align(ft, j = "Section", align = "left", part = "all")
+ft <- width(ft, j = "Section",        width = 1.4)
+ft <- width(ft, j = "Item",           width = 0.4)
+ft <- width(ft, j = "Recommendation", width = 3.0)
+ft <- width(ft, j = "Location",       width = 2.2)
+ft
+```
+
+::: {custom-style="Image Caption"}
+*Based on the STROBE Statement checklist for cross-sectional studies.* The full checklist is available at www.strobe-statement.org.
+:::
+
+\newpage
+
+::: {custom-style="Table Caption"}
+**Supplementary Methods.** CA BRFSS multi-race parsing.
+:::
+
+CA BRFSS collects multi-race responses in a single string variable: `MRACASC1` in survey years 2019, 2020, 2021, and 2023, and `MRACASC2` in 2022. Each variable encodes race domain endorsements as a concatenated string of two-digit codes (for example, `10` for White, `20` for Black or African American). We parsed each string into separate indicator variables for each race domain and used these to reconstruct the aggregated 5-group and disaggregated 16-stratum race classifications used in the analysis. Hispanic or Latino identity was taken from `HISPANC3` and applied as an override: any respondent reporting Hispanic or Latino identity was classified as Hispanic regardless of race domain endorsements.
+
+\newpage
+
+::: {custom-style="Table Caption"}
+**Supplementary Note S1.** Additional limitations.
+:::
+
+Two additional limitations relate to how race is measured across the two data sources. First, CA BRFSS uses a single multi-race response variable while KHANDLE uses a structured response set with free-text adjudication; residual measurement differences between sources could shift subgroup denominators. Second, KHANDLE combines Native Hawaiian and Pacific Islander (NHPI) responses with the Asian category, so monoracial NHPI older adults are implicitly subsumed within the aggregated Asian estimate and are not reported separately.

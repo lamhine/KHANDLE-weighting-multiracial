@@ -31,6 +31,20 @@ vars_keep_required <- c(
   "_STSTR", "_PSU"
 )
 
+# Race-domain flags for Multiracial subgroup analysis. Set by
+# extract_brfss_domain_flags() in 00_pre-cleaning_BRFSS.R; optional so an
+# older pooled RDS (pre-flag) still cleans without re-running pre-cleaning.
+brfss_subgroup_flag_vars <- c(
+  "has_white_b", "has_black_b", "has_aian_b",
+  "has_asian_b", "has_nhpi_b", "has_other_b"
+)
+
+# Hispanic origin subgroup (from HISPANC3 in pre-cleaning) and Asian
+# subgroup label (from MRACASC parsing). Optional for backward
+# compatibility with older pooled RDS files.
+brfss_hisp_origin_vars  <- c("HISP_ORIGIN")
+brfss_asian_subgroup_vars <- c("asian_subgroup_b")
+
 vars_keep_optional <- c(
   # version/track indicators
   "_LCPWTV1", "_LCPWTV2", "_LCPWTV3",
@@ -104,10 +118,24 @@ if (length(missing_required) > 0) {
   )
 }
 
-vars_keep <- c(vars_keep_required, intersect(vars_keep_optional, names(brfss_pooled)))
+vars_keep <- c(
+  vars_keep_required,
+  intersect(vars_keep_optional, names(brfss_pooled)),
+  intersect(brfss_subgroup_flag_vars, names(brfss_pooled)),
+  intersect(brfss_hisp_origin_vars, names(brfss_pooled)),
+  intersect(brfss_asian_subgroup_vars, names(brfss_pooled))
+)
 
 clean_data <- brfss_pooled[, vars_keep]
 names(clean_data) <- tolower(names(clean_data))
+
+# Fill subgroup columns with NA when pre-cleaning did not set them
+# (older pooled RDS). Harmonization will route those rows to NA.
+for (fv in tolower(brfss_subgroup_flag_vars)) {
+  if (!(fv %in% names(clean_data))) clean_data[[fv]] <- NA
+}
+if (!("hisp_origin" %in% names(clean_data)))     clean_data$hisp_origin <- NA_real_
+if (!("asian_subgroup_b" %in% names(clean_data))) clean_data$asian_subgroup_b <- NA_character_
 
 #------------------------------------------------------------------
 # Standardize VERSION from _LCPWTV1/_LCPWTV2/_LCPWTV3
@@ -182,15 +210,9 @@ clean_data$education_ca <- clean_data$educa_v2_collapse
 # Race summary
 #------------------------------------------------------------------
 
-clean_data$race_summary <- dplyr::case_when(
-  is.na(clean_data$raceth) ~ NA_real_,
-  clean_data$raceth == "Asian" ~ 1,
-  clean_data$raceth == "Black" ~ 2,
-  clean_data$raceth == "Hispanic" ~ 3,
-  clean_data$raceth == "White" ~ 4,
-  clean_data$raceth == "Multiracial" ~ 7,
-  TRUE ~ 8
-)
+# Numeric codes must match race_to_code() in R/race_constants.R
+# (1 Asian, 2 Black, 3 Hispanic, 4 White, 5 Multiracial).
+clean_data$race_summary <- race_to_code(clean_data$raceth)
 
 #------------------------------------------------------------------
 # Marital status (MARITAL all years)

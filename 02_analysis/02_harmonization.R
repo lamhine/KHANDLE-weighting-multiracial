@@ -44,6 +44,18 @@ k_req <- c(
 )
 assert_has_vars(khandle_pmm, intersect(k_req, names(khandle_pmm)), "KHANDLE PMM")
 
+# Multiracial / Hispanic / Asian subgroup indicators (optional; set in
+# 02_clean_KHANDLE_race.R and carried through MI). If any are missing,
+# the corresponding subgroup column drops to NA.
+khandle_subgroup_flags <- intersect(
+  c("has_hisp", "has_black", "has_asian", "has_white", "has_aian", "has_other",
+    "kh_hisp_mexican", "kh_hisp_csamer", "kh_hisp_prican",
+    "kh_hisp_cuban",   "kh_hisp_otherlatino",
+    "kh_asian_south",  "kh_asian_chinese", "kh_asian_japanese",
+    "kh_asian_filipino", "kh_asian_othersea"),
+  names(khandle_pmm)
+)
+
 khandle_harm <- khandle_pmm %>%
   transmute(
     id_h   = as.character(studyid),
@@ -66,14 +78,17 @@ khandle_harm <- khandle_pmm %>%
       TRUE ~ NA_real_
     ),
     
-    education_h = factor(dplyr::case_when(
-      to_num(education) %in% c(0, 1) ~ 1,
-      to_num(education) == 2         ~ 2,
-      to_num(education) == 7         ~ 3,
-      to_num(education) %in% 3:4     ~ 4,
-      to_num(education) %in% 5:6     ~ 5,
-      TRUE ~ NA_real_
-    )),
+    education_h = factor(
+      dplyr::case_when(
+        to_num(education) %in% c(0, 1) ~ 1,
+        to_num(education) == 2         ~ 2,
+        to_num(education) == 7         ~ 3,
+        to_num(education) %in% 3:4     ~ 4,
+        to_num(education) %in% 5:6     ~ 5,
+        TRUE ~ NA_real_
+      ),
+      levels = 1:5
+    ),
     
     military_h = to_num(military),
     
@@ -114,7 +129,9 @@ khandle_harm <- khandle_pmm %>%
       TRUE ~ 0
     ),
     
-    # KHANDLE income per-person (marital approximates household size)
+    # KHANDLE income per-person (marital status approximates household size).
+    # Explicit NA propagation: NA marital status must not be silently treated
+    # as single-person.
     income_pp_h = dplyr::case_when(
       to_num(income_range) == 1  ~ 10000,
       to_num(income_range) == 2  ~ 15000,
@@ -130,19 +147,32 @@ khandle_harm <- khandle_pmm %>%
       to_num(income_range) == 12 ~ 150000,
       to_num(income_range) == 13 ~ 175000,
       TRUE ~ NA_real_
-    ) / sqrt(dplyr::if_else(to_num(marital_status) %in% 1:2, 2, 1)),
+    ) / sqrt(dplyr::case_when(
+      is.na(to_num(marital_status))        ~ NA_real_,
+      to_num(marital_status) %in% 1:2      ~ 2,
+      to_num(marital_status) %in% 3:6      ~ 1,
+      TRUE                                 ~ NA_real_
+    )),
     
     brfss_sampwt_h = 1,
     county_code = NA,
-    
+
     cogimp_prob_fin_dx = to_num(w1_cogimp_prob_fin_dx)
   )
+
+# Attach KHANDLE race-domain flags (needed for Multiracial subgroups).
+if (length(khandle_subgroup_flags) > 0) {
+  khandle_harm <- khandle_harm %>%
+    dplyr::bind_cols(khandle_pmm[, khandle_subgroup_flags, drop = FALSE])
+}
 
 #------------------------------------------------------------------
 # BRFSS harmonization
 #------------------------------------------------------------------
 
-# living wage lookup is optional; if county missing, income_pp_h becomes NA anyway
+# Living-wage lookup is optional, but a missing file silently changes the
+# computed income_pp_h, so log a visible WARNING at the top rather than
+# proceeding quietly.
 lw_path <- file.path(raw_data_dir, "livingwage_MIT.csv")
 livingwage <- NULL
 if (file.exists(lw_path)) {
@@ -151,6 +181,18 @@ if (file.exists(lw_path)) {
       county_code = as.character(FIPS.code),
       Living.wage = suppressWarnings(as.numeric(Living.wage))
     )
+  # Guard against duplicated county rows: a duplicate would double-count
+  # BRFSS rows on the left_join below.
+  dup <- livingwage$county_code[duplicated(livingwage$county_code)]
+  if (length(dup) > 0) {
+    stop("livingwage_MIT.csv has duplicate county_code rows: ",
+         paste(unique(dup), collapse = ", "))
+  }
+} else {
+  warning("livingwage_MIT.csv not found at ", lw_path,
+          "; income_pp_h will skip the MIT living-wage correction. ",
+          "Results will differ from runs where the file is present.",
+          immediate. = TRUE)
 }
 
 # Required BRFSS PMM fields (based on your new MI script)
@@ -164,6 +206,16 @@ b_req <- c(
 )
 assert_has_vars(brfss_pmm, b_req, "BRFSS PMM")
 
+# BRFSS race-domain flags + Hispanic origin (optional; set in
+# 00_pre-cleaning_BRFSS.R and 01_clean_BRFSS.R and carried through MI).
+# If missing, the subgroup column drops to NA.
+brfss_subgroup_flags <- intersect(
+  c("has_white_b", "has_black_b", "has_aian_b",
+    "has_asian_b", "has_nhpi_b", "has_other_b",
+    "hisp_origin", "asian_subgroup_b"),
+  names(brfss_pmm)
+)
+
 brfss_imp2 <- brfss_pmm %>%
   mutate(
     age = dplyr::if_else(to_num(age) <= 90, to_num(age), 90),
@@ -176,34 +228,28 @@ if (!is.null(livingwage)) {
   brfss_imp2 <- brfss_imp2 %>% mutate(Living.wage = NA_real_)
 }
 
-# Income mapping differs between older (t10) vs newer (t16) BRFSS codebooks
-# We keep both mappings but select based on analysis_setup.
-income_to_cont_t10 <- function(income) {
+# BRFSS income midpoints. t10 and t16 share the same bins in our cleaned
+# files; branch here if a later codebook diverges.
+income_to_cont <- function(income) {
   dplyr::case_when(
-    income == 1 ~ 10000,
-    income == 2 ~ 15000,
-    income == 3 ~ 20000,
-    income == 4 ~ 25000,
-    income == 5 ~ 35000,
-    income == 6 ~ 50000,
-    income == 7 ~ 75000,
-    income == 8 ~ 100000,
-    income == 9 ~ 125000,
+    income == 1  ~ 10000,
+    income == 2  ~ 15000,
+    income == 3  ~ 20000,
+    income == 4  ~ 25000,
+    income == 5  ~ 35000,
+    income == 6  ~ 50000,
+    income == 7  ~ 75000,
+    income == 8  ~ 100000,
+    income == 9  ~ 125000,
     income == 10 ~ 175000,
     TRUE ~ NA_real_
   )
 }
 
-income_to_cont_t16 <- function(income) {
-  # If t16 uses the same coding in your cleaned file, keep it aligned.
-  # If you later confirm different bins for 2019–2023, update here centrally.
-  income_to_cont_t10(income)
-}
-
 brfss_imp2 <- brfss_imp2 %>%
   mutate(
     income_num = to_num(income),
-    income_cont = if (analysis_setup == "t10") income_to_cont_t10(income_num) else income_to_cont_t16(income_num),
+    income_cont = income_to_cont(income_num),
     
     # MIT living wage correction only if Living.wage present
     income_corrected = dplyr::case_when(
@@ -239,14 +285,17 @@ brfss_harm <- brfss_imp2 %>%
       TRUE ~ NA_real_
     ),
     
-    education_h = factor(dplyr::case_when(
-      to_num(education) %in% c(1, 2) ~ 1,
-      to_num(education) == 3 ~ 2,
-      to_num(education) == 4 ~ 3,
-      to_num(education) == 5 ~ 4,
-      to_num(education) == 6 ~ 5,
-      TRUE ~ NA_real_
-    )),
+    education_h = factor(
+      dplyr::case_when(
+        to_num(education) %in% c(1, 2) ~ 1,
+        to_num(education) == 3 ~ 2,
+        to_num(education) == 4 ~ 3,
+        to_num(education) == 5 ~ 4,
+        to_num(education) == 6 ~ 5,
+        TRUE ~ NA_real_
+      ),
+      levels = 1:5
+    ),
     
     military_h = to_num(military),
     
@@ -273,9 +322,15 @@ brfss_harm <- brfss_imp2 %>%
     
     brfss_sampwt_h = to_num(cdc_finalwt),
     county_code = county_code,
-    
+
     cogimp_prob_fin_dx = NA_real_
   )
+
+# Attach BRFSS race-domain flags (needed for Multiracial subgroups).
+if (length(brfss_subgroup_flags) > 0) {
+  brfss_harm <- brfss_harm %>%
+    dplyr::bind_cols(brfss_imp2[, brfss_subgroup_flags, drop = FALSE])
+}
 
 #------------------------------------------------------------------
 # Combine + derived SES variables
@@ -283,10 +338,80 @@ brfss_harm <- brfss_imp2 %>%
 
 khandle_brfss_harmonized <- bind_rows(khandle_harm, brfss_harm)
 
-# Weighted BRFSS income quantiles (only from BRFSS; requires non-missing income_pp_h and weights)
+# Multiracial subgroup (identical rule in both sources). KHANDLE has_* and
+# BRFSS has_*_b come from source-specific columns that are mutually
+# exclusive by row (KHANDLE rows have NA for *_b, BRFSS rows have NA for
+# the unprefixed names), so coalesce picks whichever is set. Rows where
+# the relevant flags are missing drop to NA.
+pick_flag <- function(df, a, b) {
+  va <- if (a %in% names(df)) df[[a]] else rep(NA, nrow(df))
+  vb <- if (b %in% names(df)) df[[b]] else rep(NA, nrow(df))
+  dplyr::coalesce(as.logical(va), as.logical(vb))
+}
+khandle_brfss_harmonized$multiracial_subgroup_h <- make_multiracial_subgroup(
+  has_white = pick_flag(khandle_brfss_harmonized, "has_white", "has_white_b"),
+  has_black = pick_flag(khandle_brfss_harmonized, "has_black", "has_black_b"),
+  has_asian = pick_flag(khandle_brfss_harmonized, "has_asian", "has_asian_b"),
+  has_aian  = pick_flag(khandle_brfss_harmonized, "has_aian",  "has_aian_b"),
+  has_nhpi  = if ("has_nhpi_b" %in% names(khandle_brfss_harmonized))
+                khandle_brfss_harmonized$has_nhpi_b else NULL,
+  has_other = pick_flag(khandle_brfss_harmonized, "has_other", "has_other_b")
+)
+rm(pick_flag)
+
+# Hispanic subgroup (from HISPANC3 for BRFSS, from W1_ETHNICITY_4-8 for
+# KHANDLE). KHANDLE's Central/South American is collapsed into Other
+# Hispanic to match the BRFSS HISPANC3 encoding.
+khandle_brfss_harmonized$hispanic_subgroup_h <- make_hispanic_subgroup(
+  hisp_origin_num = if ("hisp_origin" %in% names(khandle_brfss_harmonized))
+                      khandle_brfss_harmonized$hisp_origin else NULL,
+  kh_mexican      = khandle_brfss_harmonized$kh_hisp_mexican,
+  kh_prican       = khandle_brfss_harmonized$kh_hisp_prican,
+  kh_cuban        = khandle_brfss_harmonized$kh_hisp_cuban,
+  kh_csamer       = khandle_brfss_harmonized$kh_hisp_csamer,
+  kh_otherlatino  = khandle_brfss_harmonized$kh_hisp_otherlatino
+)
+
+# Asian subgroup. KHANDLE indicator columns (kh_asian_*) come from
+# W1_ETHNICITY_9-13; BRFSS subgroup label (asian_subgroup_b) was set in
+# 00_pre-cleaning_BRFSS.R by parsing MRACASC1/2 and carried through MI.
+# make_asian_subgroup coalesces the KHANDLE indicators with the BRFSS
+# label into a single factor level per row.
+khandle_asian_subgroup_f <- make_asian_subgroup(
+  ascii_codes_list = NULL,
+  kh_chinese  = khandle_brfss_harmonized$kh_asian_chinese,
+  kh_filipino = khandle_brfss_harmonized$kh_asian_filipino,
+  kh_japanese = khandle_brfss_harmonized$kh_asian_japanese,
+  kh_south    = khandle_brfss_harmonized$kh_asian_south,
+  kh_othersea = khandle_brfss_harmonized$kh_asian_othersea
+)
+brfss_asian_label <- if ("asian_subgroup_b" %in% names(khandle_brfss_harmonized)) {
+  factor(khandle_brfss_harmonized$asian_subgroup_b, levels = ASIAN_SUBGROUPS)
+} else {
+  factor(rep(NA_character_, nrow(khandle_brfss_harmonized)),
+         levels = ASIAN_SUBGROUPS)
+}
+# Coalesce factor outputs by converting to character, picking non-NA,
+# then back to factor over the canonical level order.
+asian_combined <- dplyr::coalesce(
+  as.character(khandle_asian_subgroup_f),
+  as.character(brfss_asian_label)
+)
+khandle_brfss_harmonized$asian_subgroup_h <- factor(
+  asian_combined, levels = ASIAN_SUBGROUPS
+)
+rm(khandle_asian_subgroup_f, brfss_asian_label, asian_combined)
+
+# 16-stratum combined race factor used by the subgroup-stratified IOSW.
+khandle_brfss_harmonized <- add_race_combined_factor(khandle_brfss_harmonized)
+
+# Weighted BRFSS income quantiles. Compute within a single imputation
+# (imp_h == 1) so that the stacked 20-imputation long format does not
+# inflate effective N 20x and bias quantiles toward imputed-copy modes.
+brfss_imp1 <- brfss_harm %>% dplyr::filter(imp_h == 1)
 wtd_quarts <- Hmisc::wtd.quantile(
-  brfss_harm$income_pp_h,
-  weights = brfss_harm$brfss_sampwt_h,
+  brfss_imp1$income_pp_h,
+  weights = brfss_imp1$brfss_sampwt_h,
   probs = c(0.25, 0.5, 0.75),
   na.rm = TRUE
 )
@@ -309,38 +434,75 @@ khandle_brfss_harmonized <- khandle_brfss_harmonized %>%
       TRUE ~ 0
     ),
     
-    income_quartile = factor(dplyr::case_when(
-      is.na(income_pp_h) ~ NA_real_,
-      income_pp_h <= wtd_quarts[1] ~ 1,
-      income_pp_h <= wtd_quarts[2] ~ 2,
-      income_pp_h <= wtd_quarts[3] ~ 3,
-      TRUE ~ 4
-    )),
-    
-    education2_h = factor(dplyr::case_when(
-      education_h %in% c(1, 2, 3) ~ 1,
-      education_h == 4 ~ 2,
-      education_h == 5 ~ 3,
-      TRUE ~ NA_real_
-    )),
-    
-    education3_h = factor(dplyr::case_when(
-      education_h %in% c(1, 2) ~ 1,
-      education_h == 3 ~ 2,
-      education_h == 4 ~ 3,
-      education_h == 5 ~ 4,
-      TRUE ~ NA_real_
-    ))
+    income_quartile = factor(
+      dplyr::case_when(
+        is.na(income_pp_h) ~ NA_real_,
+        income_pp_h <= wtd_quarts[1] ~ 1,
+        income_pp_h <= wtd_quarts[2] ~ 2,
+        income_pp_h <= wtd_quarts[3] ~ 3,
+        TRUE ~ 4
+      ),
+      levels = 1:4
+    ),
+
+    education2_h = factor(
+      dplyr::case_when(
+        education_h %in% c(1, 2, 3) ~ 1,
+        education_h == 4 ~ 2,
+        education_h == 5 ~ 3,
+        TRUE ~ NA_real_
+      ),
+      levels = 1:3
+    ),
+
+    education3_h = factor(
+      dplyr::case_when(
+        education_h %in% c(1, 2) ~ 1,
+        education_h == 3 ~ 2,
+        education_h == 4 ~ 3,
+        education_h == 5 ~ 4,
+        TRUE ~ NA_real_
+      ),
+      levels = 1:4
+    )
   )
 
 #------------------------------------------------------------------
 # Quick checks
 #------------------------------------------------------------------
 
-cat("\nRace by source (rows):\n")
-print(table(khandle_brfss_harmonized$race_summary_h,
-            khandle_brfss_harmonized$brfss_h,
-            useNA = "ifany"))
+cat("\nRace by source (rows), small cells masked:\n")
+print_table_safe(khandle_brfss_harmonized$race_summary_h,
+                 khandle_brfss_harmonized$brfss_h)
+
+# Subgroup breakdowns by source. Use imp_h == 1 to deduplicate the long
+# stack; print_table_safe masks cells < MIN_CELL_N so the log cannot
+# leak small subgroup counts.
+if ("race_combined_f" %in% names(khandle_brfss_harmonized)) {
+  slice1 <- khandle_brfss_harmonized %>% dplyr::filter(imp_h == 1)
+
+  cat("\nCombined 16-stratum race factor by source (imp_h == 1, small cells masked):\n")
+  print_table_safe(as.character(slice1$race_combined_f), slice1$brfss_h)
+
+  cat("\nMultiracial subgroup by source (small cells masked):\n")
+  mr_slice <- slice1 %>% dplyr::filter(!is.na(multiracial_subgroup_h))
+  if (nrow(mr_slice) > 0) {
+    print_table_safe(as.character(mr_slice$multiracial_subgroup_h),
+                     mr_slice$brfss_h)
+  }
+
+  cat("\nHispanic subgroup by source (small cells masked):\n")
+  h_slice <- slice1 %>% dplyr::filter(!is.na(hispanic_subgroup_h))
+  if (nrow(h_slice) > 0) {
+    print_table_safe(as.character(h_slice$hispanic_subgroup_h), h_slice$brfss_h)
+  }
+
+  cat("\nAsian subgroup by source (small cells masked):\n")
+  a_slice <- slice1 %>% dplyr::filter(!is.na(asian_subgroup_h))
+  if (nrow(a_slice) > 0) {
+    print_table_safe(as.character(a_slice$asian_subgroup_h), a_slice$brfss_h)
+  }
+}
 
 cat("\nBRFSS county missingness (imp 1):\n")
 print(
